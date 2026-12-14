@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#090b10" />
+  <meta name="color-scheme" content="dark" />
+  <meta name="description" content="PicoPhone 手机镜像 — 面向 PICO Space Pro 的空间级 Android 手机镜像体验" />
+  <title>PicoPhone 手机镜像</title>
+
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="/icons/icon.svg" />
+  <link rel="apple-touch-icon" href="/icons/icon-192.png" />
+
+  <link rel="stylesheet" href="/styles/theme.css" />
+  <link rel="stylesheet" href="/styles/main.css" />
+</head>
+<body>
+  <!-- Spatial Obsidian Atmospheric Backdrop -->
+  <div class="spatial-backdrop" aria-hidden="true"></div>
+
+  <!-- Main Application Shell -->
+  <main class="app-root">
+    <!-- Idle / Connection Hub View -->
+    <section id="hub-view" class="app-view hub-view is-active" aria-label="手机连接中心"></section>
+
+    <!-- Active Spatial Mirroring View -->
+    <section id="mirror-view" class="app-view mirror-view" aria-label="手机实时镜像窗口"></section>
+  </main>
+
+  <!-- Android 11+ Wireless Debugging Pairing Wizard Modal -->
+  <div id="wizard-backdrop" class="modal-backdrop" aria-hidden="true"></div>
+
+  <!-- Settings Slide-Over Drawer -->
+  <div id="drawer-backdrop" class="drawer-backdrop" aria-hidden="true"></div>
+  <aside id="settings-drawer" class="settings-drawer" aria-label="镜像设置" aria-hidden="true"></aside>
+
+  <!-- Spatial Frosted Toast Notification Stack -->
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script type="module" src="/js/ui/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg_void">#FF07090E</color>
+    <color name="bg_base">#FF090B10</color>
+    <color name="bg_card">#CC151B28</color>
+    <color name="bg_card_elevated">#E6182030</color>
+    <color name="bg_row">#991B2334</color>
+    <color name="bg_input">#CC0B0F18</color>
+    <color name="bg_bezel_chassis">#FF131720</color>
+    <color name="bg_oled">#FF030406</color>
+
+    <color name="border_glass">#26FFFFFF</color>
+    <color name="border_specular">#38FFFFFF</color>
+    <color name="border_accent">#804F8CFF</color>
+
+    <color name="text_primary">#F5F7FAFF</color>
+    <color name="text_secondary">#BFC8D4EC</color>
+    <color name="text_muted">#8F94A2BC</color>
+
+    <color name="accent_primary">#FF4F8CFF</color>
+    <color name="accent_primary_dark">#FF3B76F0</color>
+    <color name="accent_cyan">#FF38BDF8</color>
+    <color name="accent_indigo">#FF7C6CFF</color>
+
+    <color name="status_success">#FF34D399</color>
+    <color name="status_warning">#FFFBBF24</color>
+    <color name="status_danger">#FFF87171</color>
+    <color name="status_gray">#FF7B879E</color>
+</resources>

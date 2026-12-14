@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Subtle spatial orbital glow -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M18,54 A36,20 0 1,1 90,54 A36,20 0 1,1 18,54 Z"
+        android:strokeAlpha="0.45"
+        android:strokeColor="#FF60A5FA"
+        android:strokeWidth="1.6" />
+
+    <!-- Titanium phone chassis -->
+    <path
+        android:fillColor="#FF141925"
+        android:pathData="M42,22 L66,22 C70.4,22 74,25.6 74,30 L74,78 C74,82.4 70.4,86 66,86 L42,86 C37.6,86 34,82.4 34,78 L34,30 C34,25.6 37.6,22 42,22 Z"
+        android:strokeColor="#FF9EB0CC"
+        android:strokeWidth="2.4" />
+
+    <!-- Luminous glass OLED screen -->
+    <path
+        android:fillColor="#FF245CE6"
+        android:pathData="M43,26 L65,26 C68.3,26 71,28.7 71,32 L71,76 C71,79.3 68.3,82 65,82 L43,82 C39.7,82 37,79.3 37,76 L37,32 C37,28.7 39.7,26 43,26 Z" />
+
+    <!-- Soft top glass sheen -->
+    <path
+        android:fillAlpha="0.22"
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M43,26 L65,26 C67,26 69,27.5 70,29.5 L37,62 L37,32 C37,28.7 39.7,26 43,26 Z" />
+
+    <!-- Camera pill -->
+    <path
+        android:fillColor="#FF090B10"
+        android:pathData="M49,29 L59,29 C60.1,29 61,29.9 61,31 C61,32.1 60.1,33 59,33 L49,33 C47.9,33 47,32.1 47,31 C47,29.9 47.9,29 49,29 Z" />
+
+    <!-- Spatial wireless waves inside screen -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M44,50 C49,45 59,45 64,50"
+        android:strokeColor="#FFE0F2FE"
+        android:strokeLineCap="round"
+        android:strokeWidth="2.4" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M48,55.5 C51.2,52.5 56.8,52.5 60,55.5"
+        android:strokeColor="#FFBAE6FD"
+        android:strokeLineCap="round"
+        android:strokeWidth="2.4" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M54,60 m-2.2,0 a2.2,2.2 0 1,0 4.4,0 a2.2,2.2 0 1,0 -4.4,0" />
+
+    <!-- Home gesture pill -->
+    <path
+        android:fillAlpha="0.85"
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M47,77 L61,77 C61.8,77 62.5,77.7 62.5,78.5 C62.5,79.3 61.8,80 61,80 L47,80 C46.2,80 45.5,79.3 45.5,78.5 C45.5,77.7 46.2,77 47,77 Z" />
+</vector>

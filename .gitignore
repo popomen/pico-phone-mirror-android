@@ -1,0 +1,24 @@
+# Build & APK outputs
+build/
+dist/
+
+# Local secrets & device-specific overrides (never commit)
+.env
+.env.local
+.env.*.local
+local.properties
+
+# Signing keystores (keep local for consistent upgrades; do not commit private keys)
+keystore/*.jks
+*.jks
+*.keystore
+
+# Logs & runtime/dependency artifacts
+*.log
+data/
+node_modules/
+
+# OS & IDE metadata
+.DS_Store
+.idea/
+*.iml

@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#171d2c"/>
+      <stop offset="50%" stop-color="#0d111a"/>
+      <stop offset="100%" stop-color="#07090e"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="50%" cy="38%" r="55%">
+      <stop offset="0%" stop-color="#4f8cff" stop-opacity="0.34"/>
+      <stop offset="55%" stop-color="#6b5cff" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#090b10" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="bezel" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#a2b0c8"/>
+      <stop offset="35%" stop-color="#535d70"/>
+      <stop offset="70%" stop-color="#2c323f"/>
+      <stop offset="100%" stop-color="#7c89a1"/>
+    </linearGradient>
+    <linearGradient id="screen" x1="15%" y1="0%" x2="85%" y2="100%">
+      <stop offset="0%" stop-color="#2563eb"/>
+      <stop offset="48%" stop-color="#4338ca"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+    <linearGradient id="wave" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#60a5fa" stop-opacity="0.1"/>
+      <stop offset="50%" stop-color="#93c5fd" stop-opacity="0.9"/>
+      <stop offset="100%" stop-color="#60a5fa" stop-opacity="0.1"/>
+    </linearGradient>
+  </defs>
+
+  <!-- App squircle backdrop -->
+  <rect width="512" height="512" rx="112" fill="url(#bg)"/>
+  <rect width="512" height="512" rx="112" fill="url(#glow)"/>
+  <rect x="6" y="6" width="500" height="500" rx="108" fill="none" stroke="rgba(255,255,255,0.12)" stroke-width="3"/>
+
+  <!-- Subtle spatial depth arcs -->
+  <ellipse cx="256" cy="256" rx="196" ry="118" fill="none" stroke="url(#wave)" stroke-width="3" opacity="0.5" transform="rotate(-14 256 256)"/>
+  <ellipse cx="256" cy="256" rx="164" ry="96" fill="none" stroke="url(#wave)" stroke-width="2" opacity="0.35" transform="rotate(14 256 256)"/>
+
+  <!-- Titanium phone outer frame -->
+  <rect x="164" y="84" width="184" height="344" rx="40" fill="#131722" stroke="url(#bezel)" stroke-width="8"/>
+  <!-- Inner glass screen -->
+  <rect x="178" y="98" width="156" height="316" rx="30" fill="url(#screen)"/>
+  <!-- Glass specular sheen -->
+  <path d="M178 128 C178 106 196 98 214 98 L304 98 C275 170 230 230 178 278 Z" fill="rgba(255,255,255,0.13)"/>
+
+  <!-- Dynamic pill / camera cutout -->
+  <rect x="230" y="112" width="52" height="12" rx="6" fill="#090b10"/>
+
+  <!-- Minimal spatial UI cards inside screen -->
+  <rect x="198" y="156" width="116" height="58" rx="16" fill="rgba(255,255,255,0.16)" stroke="rgba(255,255,255,0.22)" stroke-width="1.5"/>
+  <circle cx="222" cy="185" r="11" fill="#60a5fa"/>
+  <rect x="242" y="175" width="54" height="8" rx="4" fill="rgba(255,255,255,0.85)"/>
+  <rect x="242" y="190" width="38" height="6" rx="3" fill="rgba(255,255,255,0.48)"/>
+
+  <!-- 2x2 app icons -->
+  <rect x="198" y="232" width="50" height="50" rx="14" fill="rgba(255,255,255,0.18)"/>
+  <rect x="264" y="232" width="50" height="50" rx="14" fill="rgba(96,165,250,0.38)"/>
+  <rect x="198" y="298" width="50" height="50" rx="14" fill="rgba(167,139,250,0.34)"/>
+  <rect x="264" y="298" width="50" height="50" rx="14" fill="rgba(52,211,153,0.32)"/>
+
+  <!-- Bottom home indicator -->
+  <rect x="224" y="394" width="64" height="6" rx="3" fill="rgba(255,255,255,0.78)"/>
+</svg>

@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">PicoPhone 镜像</string>
+    <string name="app_subtitle">面向 PICO Space Pro 的原生空间手机镜像</string>
+    <string name="hub_saved_title">已保存设备</string>
+    <string name="hub_lan_title">局域网自动发现</string>
+    <string name="hub_quick_title">快速无线连接</string>
+    <string name="hub_connect_now">立即镜像</string>
+    <string name="hub_refresh">刷新扫描</string>
+    <string name="hub_settings">画质与操控设置</string>
+    <string name="hub_endpoint_hint">IP:端口（如 192.168.1.100:5555）</string>
+    <string name="hub_alias_hint">设备备注名（可选）</string>
+    <string name="state_connecting">正在连接手机镜像…</string>
+    <string name="state_authorizing">请在手机上点击「允许 USB 调试」</string>
+    <string name="state_disconnected">已断开镜像连接</string>
+    <string name="ime_hint">输入中文、英文或 Emoji，点击发送直接输入到手机…</string>
+    <string name="ime_send">发送</string>
+    <string name="pattern_hint">Android 16 保护锁屏画面（黑屏属正常），照下方点阵划动即可解锁</string>
+</resources>

@@ -1,0 +1,190 @@
+/* ==========================================================================
+   PicoPhone Mirror — Spatial Obsidian & Dark Titanium Design Tokens
+   Designed for PICO Space Pro (2D floating spatial window & desktop XR browser)
+   ========================================================================== */
+
+:root {
+  /* Core Spatial Obsidian Palette */
+  --bg-void: #07090e;
+  --bg-base: #090b10;
+  --bg-elevated: rgba(19, 24, 35, 0.76);
+  --bg-glass: rgba(22, 28, 42, 0.68);
+  --bg-glass-strong: rgba(16, 21, 32, 0.86);
+  --bg-glass-hover: rgba(38, 47, 68, 0.74);
+  --bg-glass-active: rgba(54, 68, 98, 0.82);
+  --bg-input: rgba(10, 14, 22, 0.72);
+
+  /* Specular Borders & Highlights */
+  --border-subtle: rgba(255, 255, 255, 0.08);
+  --border-glass: rgba(255, 255, 255, 0.13);
+  --border-specular: rgba(255, 255, 255, 0.22);
+  --border-focus: rgba(96, 165, 250, 0.65);
+
+  /* Typography Colors */
+  --text-primary: rgba(247, 249, 255, 0.96);
+  --text-secondary: rgba(198, 208, 228, 0.74);
+  --text-muted: rgba(148, 162, 188, 0.56);
+  --text-inverse: #070a12;
+
+  /* Spatial Accent Colors */
+  --accent-primary: #4f8cff;
+  --accent-primary-hover: #699fff;
+  --accent-primary-soft: rgba(79, 140, 255, 0.18);
+  --accent-indigo: #7c6cff;
+  --accent-cyan: #38bdf8;
+  --accent-glow: rgba(79, 140, 255, 0.36);
+
+  /* Semantic Status Colors */
+  --status-success: #34d399;
+  --status-success-soft: rgba(52, 211, 153, 0.16);
+  --status-warning: #fbbf24;
+  --status-warning-soft: rgba(251, 191, 36, 0.16);
+  --status-danger: #f87171;
+  --status-danger-soft: rgba(248, 113, 113, 0.16);
+
+  /* Titanium Phone Bezel Material */
+  --titanium-outer: linear-gradient(
+    145deg,
+    rgba(218, 227, 244, 0.34) 0%,
+    rgba(116, 128, 150, 0.24) 28%,
+    rgba(35, 41, 52, 0.78) 58%,
+    rgba(148, 162, 188, 0.28) 100%
+  );
+  --titanium-chassis: #131720;
+  --oled-bezel: #040507;
+  --bezel-shadow:
+    0 34px 92px rgba(0, 0, 0, 0.76),
+    0 12px 32px rgba(0, 0, 0, 0.54),
+    0 0 0 1px rgba(255, 255, 255, 0.08),
+    inset 0 1px 1px rgba(255, 255, 255, 0.24);
+
+  /* Glass Effects */
+  --blur-glass: blur(24px) saturate(165%);
+  --blur-heavy: blur(34px) saturate(180%);
+  --shadow-glass:
+    0 18px 48px rgba(0, 0, 0, 0.45),
+    0 4px 14px rgba(0, 0, 0, 0.3),
+    inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  --shadow-floating:
+    0 12px 32px rgba(0, 0, 0, 0.56),
+    inset 0 1px 0 rgba(255, 255, 255, 0.16);
+
+  /* Spatial VR Hit Targets (Generous for ray-pointer & hand-tracking pinch) */
+  --hit-min: 40px;
+  --hit-comfortable: 44px;
+
+  /* Radii */
+  --radius-sm: 10px;
+  --radius-md: 16px;
+  --radius-lg: 22px;
+  --radius-xl: 30px;
+  --radius-pill: 999px;
+
+  /* Motion */
+  --ease-spatial: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-spring: cubic-bezier(0.18, 0.89, 0.32, 1.15);
+  --dur-fast: 150ms;
+  --dur-normal: 260ms;
+  --dur-slow: 400ms;
+
+  /* Typography */
+  --font-sans: "PingFang SC", "HarmonyOS Sans SC", "MiSans", "Noto Sans SC",
+    "SF Pro Text", "Microsoft YaHei", -apple-system, BlinkMacSystemFont,
+    "Segoe UI", Roboto, sans-serif;
+  --font-mono: "SF Mono", "JetBrains Mono", ui-monospace, SFMono-Regular,
+    Menlo, Consolas, monospace;
+
+  /* Z-Index Layers */
+  --z-base: 1;
+  --z-bezel: 10;
+  --z-ripple: 20;
+  --z-chrome: 30;
+  --z-rail: 35;
+  --z-ime: 40;
+  --z-drop: 50;
+  --z-modal-backdrop: 70;
+  --z-modal: 80;
+  --z-toast: 100;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+  -webkit-tap-highlight-color: transparent;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background-color: var(--bg-base);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  user-select: none;
+}
+
+button,
+input,
+select,
+textarea {
+  font-family: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+  border: none;
+  background: transparent;
+  padding: 0;
+}
+
+input,
+textarea {
+  user-select: text;
+}
+
+/* Custom sleek dark scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.16);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.28);
+}
+
+/* Accessibility focus ring optimized for VR & keyboard nav */
+:focus-visible {
+  outline: 2px solid var(--border-focus);
+  outline-offset: 2px;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}

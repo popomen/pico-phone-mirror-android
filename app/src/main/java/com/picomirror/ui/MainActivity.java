@@ -38,6 +38,7 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import com.picomirror.adb.MdnsDiscovery;
+import com.picomirror.adb.WifiDirectNetwork;
 import com.picomirror.app.R;
 import com.picomirror.input.AndroidKeyMapper;
 import com.picomirror.input.TouchInputController;
@@ -115,6 +116,7 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     private LinearLayout mirrorView;
 
     // Hub dynamic views
+    private TextView vpnHintBanner;
     private LinearLayout savedListContainer;
     private LinearLayout lanListContainer;
     private TextView savedCountBadge;
@@ -137,6 +139,7 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     private ProgressBar statusProgress;
     private TextView statusTitleText;
     private TextView statusDetailText;
+    private TextView statusReconnectBtn;
 
     // Right action rail views
     private ScrollView railItemsScroll;
@@ -252,8 +255,13 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     @Override
     protected void onStart() {
         super.onStart();
-        if (!inMirrorView && mdnsDiscovery != null) {
-            mdnsDiscovery.start();
+        if (!inMirrorView) {
+            if (vpnHintBanner != null) {
+                vpnHintBanner.setVisibility(WifiDirectNetwork.isVpnActive(this) ? View.VISIBLE : View.GONE);
+            }
+            if (mdnsDiscovery != null) {
+                mdnsDiscovery.start();
+            }
         }
     }
 
@@ -436,6 +444,20 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         settingsBtn.setBackgroundResource(R.drawable.bg_btn_secondary);
         header.addView(settingsBtn, new LinearLayout.LayoutParams(dp(42), dp(42)));
         container.addView(header);
+
+        // Dynamic VPN notice banner (shown only when TUN/VPN is active)
+        vpnHintBanner = new TextView(this);
+        vpnHintBanner.setText("检测到本机已开启 VPN：连接局域网手机时将自动尝试 Wi-Fi 直连；若仍受阻，请在 VPN 中将「PicoPhone 镜像」加入分流白名单");
+        vpnHintBanner.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        vpnHintBanner.setTextColor(0xFFFDE68A);
+        vpnHintBanner.setLineSpacing(dp(2), 1f);
+        vpnHintBanner.setBackgroundResource(R.drawable.bg_device_row);
+        vpnHintBanner.setPadding(dp(12), dp(9), dp(12), dp(9));
+        vpnHintBanner.setVisibility(View.GONE);
+        LinearLayout.LayoutParams vpnLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        vpnLp.bottomMargin = dp(12);
+        container.addView(vpnHintBanner, vpnLp);
 
         // Card 1: Saved Phones
         LinearLayout savedCard = makeGlassCard();
@@ -774,17 +796,34 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
 
         statusDetailText = new TextView(this);
         statusDetailText.setText("");
-        statusDetailText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        statusDetailText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
         statusDetailText.setTextColor(0xFFB4C3DE);
         statusDetailText.setGravity(Gravity.CENTER);
+        statusDetailText.setLineSpacing(dp(3), 1f);
         LinearLayout.LayoutParams detLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        detLp.topMargin = dp(6);
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        detLp.topMargin = dp(8);
         detLp.bottomMargin = dp(18);
         overlay.addView(statusDetailText, detLp);
 
+        LinearLayout btnRow = new LinearLayout(this);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+        btnRow.setGravity(Gravity.CENTER);
+
+        statusReconnectBtn = makePillButton("重新连接", true, v -> {
+            if (!activeHost.isEmpty()) {
+                startMirrorSession(activeHost, activePort, activeAlias);
+            }
+        });
+        statusReconnectBtn.setVisibility(View.GONE);
+        LinearLayout.LayoutParams reconnLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        reconnLp.rightMargin = dp(10);
+        btnRow.addView(statusReconnectBtn, reconnLp);
+
         TextView cancelBtn = makePillButton("返回连接中心", false, v -> stopMirrorSession(true));
-        overlay.addView(cancelBtn);
+        btnRow.addView(cancelBtn);
+        overlay.addView(btnRow);
 
         return overlay;
     }
@@ -872,6 +911,9 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         imeBarController.hide();
         hubView.setVisibility(View.VISIBLE);
         mirrorView.setVisibility(View.GONE);
+        if (vpnHintBanner != null) {
+            vpnHintBanner.setVisibility(WifiDirectNetwork.isVpnActive(this) ? View.VISIBLE : View.GONE);
+        }
         renderSavedProfiles();
         if (mdnsDiscovery != null) {
             mdnsDiscovery.start();
@@ -1122,6 +1164,12 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
                         config,
                         sessionListener
                 );
+                WifiDirectNetwork.RoutePlan routePlan = WifiDirectNetwork.resolveRoutePlan(MainActivity.this, host);
+                client.setNetworkRoute(
+                        routePlan.primarySocketFactory,
+                        routePlan.fallbackSocketFactory,
+                        routePlan.vpnActive
+                );
 
                 mainHandler.post(() -> {
                     if (sid != activeSessionId || !inMirrorView) {
@@ -1360,6 +1408,7 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
             topStatusDot.setBackgroundResource(R.drawable.bg_dot_connecting);
             statusOverlay.setVisibility(View.VISIBLE);
             statusProgress.setVisibility(View.VISIBLE);
+            if (statusReconnectBtn != null) statusReconnectBtn.setVisibility(View.GONE);
             statusTitleText.setText(state == ScrcpyClient.State.AUTHORIZING
                     ? getString(R.string.state_authorizing)
                     : getString(R.string.state_connecting));
@@ -1372,6 +1421,9 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
             topStatusDot.setBackgroundResource(R.drawable.bg_dot_error);
             statusOverlay.setVisibility(View.VISIBLE);
             statusProgress.setVisibility(View.GONE);
+            if (statusReconnectBtn != null) {
+                statusReconnectBtn.setVisibility(activeHost.isEmpty() ? View.GONE : View.VISIBLE);
+            }
             statusTitleText.setText(state == ScrcpyClient.State.ERROR ? "镜像连接中断" : "连接已断开");
             statusDetailText.setText(message != null ? message : "请确认手机无线调试处于开启状态");
         } else {

@@ -222,17 +222,48 @@ public final class AdbKeyPair {
     }
 
     /**
-     * Sign ADB's 20-byte AUTH_TOKEN using raw RSA private exponentiation (RSA/ECB/NoPadding).
+     * Sign ADB's 20-byte AUTH_TOKEN using raw RSA private exponentiation (RSA/ECB/NoPadding),
+     * with a deterministic pure-BigInteger CRT fallback for JCE provider safety across Android ROMs.
      */
     public byte[] signToken(byte[] token) throws GeneralSecurityException {
         byte[] block = buildTokenSignBlock(token);
-        Cipher cipher = Cipher.getInstance("RSA/ECB/NoPadding");
-        cipher.init(Cipher.ENCRYPT_MODE, privateKey);
-        byte[] sig = cipher.doFinal(block);
+        try {
+            Cipher cipher = Cipher.getInstance("RSA/ECB/NoPadding");
+            cipher.init(Cipher.ENCRYPT_MODE, privateKey);
+            return normalizeSignatureBytes(cipher.doFinal(block));
+        } catch (GeneralSecurityException | RuntimeException primaryErr) {
+            return signTokenBigInteger(token);
+        }
+    }
+
+    /**
+     * Provider-independent raw RSA private exponentiation via CRT (Garner's formula).
+     */
+    public byte[] signTokenBigInteger(byte[] token) {
+        byte[] block = buildTokenSignBlock(token);
+        BigInteger m = new BigInteger(1, block);
+        BigInteger p = privateKey.getPrimeP();
+        BigInteger q = privateKey.getPrimeQ();
+        BigInteger dP = privateKey.getPrimeExponentP();
+        BigInteger dQ = privateKey.getPrimeExponentQ();
+        BigInteger qInv = privateKey.getCrtCoefficient();
+
+        BigInteger sigInt;
+        if (p != null && q != null && dP != null && dQ != null && qInv != null) {
+            BigInteger m1 = m.modPow(dP, p);
+            BigInteger m2 = m.modPow(dQ, q);
+            BigInteger h = qInv.multiply(m1.subtract(m2)).mod(p);
+            sigInt = m2.add(h.multiply(q));
+        } else {
+            sigInt = m.modPow(privateKey.getPrivateExponent(), privateKey.getModulus());
+        }
+        return normalizeSignatureBytes(sigInt.toByteArray());
+    }
+
+    private static byte[] normalizeSignatureBytes(byte[] sig) {
         if (sig.length == KEY_LENGTH_BYTES) {
             return sig;
         }
-        // Normalize big-endian output to exact 256 bytes if leading zeros were stripped
         byte[] fixed = new byte[KEY_LENGTH_BYTES];
         if (sig.length > KEY_LENGTH_BYTES) {
             System.arraycopy(sig, sig.length - KEY_LENGTH_BYTES, fixed, 0, KEY_LENGTH_BYTES);

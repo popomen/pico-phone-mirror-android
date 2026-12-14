@@ -6,6 +6,7 @@ import com.picomirror.adb.AdbStream;
 import com.picomirror.adb.AdbSyncClient;
 
 import java.io.BufferedReader;
+import java.io.EOFException;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
@@ -21,6 +22,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import javax.net.SocketFactory;
 
 /**
  * Pure-Java native scrcpy v5.1 client over direct TCP ADB (ZERO android.* imports).
@@ -164,6 +166,10 @@ public class ScrcpyClient {
     private volatile AdbStream audioStream;
     private volatile AdbStream controlStream;
 
+    private volatile SocketFactory primarySocketFactory;
+    private volatile SocketFactory fallbackSocketFactory;
+    private volatile boolean vpnActiveHint = false;
+
     private ScheduledExecutorService scheduler;
     private ExecutorService filePushExecutor;
 
@@ -230,6 +236,15 @@ public class ScrcpyClient {
         return config;
     }
 
+    /**
+     * Configure optional primary/fallback SocketFactory (e.g., physical Wi-Fi direct bypass when VPN is active).
+     */
+    public void setNetworkRoute(SocketFactory primary, SocketFactory fallback, boolean vpnActiveHint) {
+        this.primarySocketFactory = primary;
+        this.fallbackSocketFactory = fallback;
+        this.vpnActiveHint = vpnActiveHint;
+    }
+
     public void start() {
         if (!started.compareAndSet(false, true) || stopped.get()) {
             return;
@@ -279,16 +294,22 @@ public class ScrcpyClient {
                     ? providedKeyPair
                     : AdbKeyPair.loadOrCreate(keyDir);
 
-            AdbConnection conn = new AdbConnection(config.host, config.port, keyPair, () -> {
-                if (!stopped.get()) {
-                    updateState(State.AUTHORIZING, "请在手机屏幕上点击「允许无线调试」");
-                }
-            });
+            AdbConnection conn = new AdbConnection(
+                    config.host,
+                    config.port,
+                    keyPair,
+                    () -> {
+                        if (!stopped.get()) {
+                            updateState(State.AUTHORIZING, "请在手机屏幕上点击「允许无线调试」");
+                        }
+                    },
+                    primarySocketFactory,
+                    fallbackSocketFactory,
+                    vpnActiveHint
+            );
             conn.setDisconnectListener(err -> {
                 if (!stopped.get()) {
-                    String msg = (err != null && err.getMessage() != null)
-                            ? "ADB 连接已断开: " + err.getMessage()
-                            : "ADB 连接已断开";
+                    String msg = formatDisconnectError(err);
                     emitError(msg, true);
                     stopInternal(true, msg);
                 }
@@ -1096,7 +1117,27 @@ public class ScrcpyClient {
         }
     }
 
+    private static String formatDisconnectError(Exception err) {
+        if (err == null) {
+            return "ADB 连接已断开";
+        }
+        if (err instanceof EOFException) {
+            return "与手机的 ADB 连接已中断（手机可能切换网络、关闭无线调试，或被其他设备抢占了 ADB 连接）";
+        }
+        String msg = err.getMessage();
+        if (msg == null || msg.isEmpty()) {
+            return "ADB 连接已断开: " + err.getClass().getSimpleName();
+        }
+        if (msg.contains("Unexpected EOF")) {
+            return "与手机的 ADB 连接已中断（手机可能切换网络、关闭无线调试，或被其他设备抢占了 ADB 连接）";
+        }
+        return "ADB 连接已断开: " + msg;
+    }
+
     private static String formatConnectError(Throwable t) {
+        if (t instanceof AdbConnection.AdbHandshakeException) {
+            return t.getMessage();
+        }
         String msg = t.getMessage();
         if (msg == null || msg.isEmpty()) {
             return "连接失败: " + t.getClass().getSimpleName();

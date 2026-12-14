@@ -1,3 +1,4 @@
+import com.picomirror.adb.AdbConnection;
 import com.picomirror.adb.AdbKeyPair;
 import com.picomirror.adb.AdbProtocol;
 import com.picomirror.scrcpy.DeviceStateParser;
@@ -9,12 +10,19 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.math.BigInteger;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.SocketAddress;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.Arrays;
+import java.util.concurrent.atomic.AtomicInteger;
+import javax.net.SocketFactory;
 
 /**
  * Pure-JVM unit test suite for PicoPhone Mirror native Android core
@@ -513,10 +521,172 @@ public final class UnitTests {
             assertEquals(false, cfg.turnScreenOff, "cfg turnScreenOff default");
         });
 
+        // ------------------------------------------------------------------
+        // 6. AdbKeyPair CRT fallback + AdbConnection EOF / VPN-bypass / retry tests
+        // ------------------------------------------------------------------
+        test("AdbKeyPair: pure-BigInteger CRT signing matches Cipher RSA/ECB/NoPadding", () -> {
+            AdbKeyPair kp = AdbKeyPair.generate("crt-test@pico");
+            byte[] token = new byte[20];
+            for (int i = 0; i < 20; i++) token[i] = (byte) (0xa0 + i);
+            byte[] sigPrimary = kp.signToken(token);
+            byte[] sigCrt = kp.signTokenBigInteger(token);
+            assertArrayEquals(sigPrimary, sigCrt, "CRT signature equals Cipher signature");
+        });
+
+        test("AdbConnection: primary factory early EOF falls back to secondary SocketFactory", () -> {
+            AdbKeyPair kp = AdbKeyPair.generate("fallback@pico");
+            try (ServerSocket eofServer = new ServerSocket(0, 5, InetAddress.getByName("127.0.0.1"));
+                 ServerSocket okServer = new ServerSocket(0, 5, InetAddress.getByName("127.0.0.1"))) {
+                final int eofPort = eofServer.getLocalPort();
+                final int okPort = okServer.getLocalPort();
+
+                Thread tEof = new Thread(() -> {
+                    try (Socket s = eofServer.accept()) {
+                        AdbProtocol.readPacket(s.getInputStream());
+                        // Simulate TUN proxy closing immediately with 0 bytes returned
+                    } catch (IOException ignored) {}
+                });
+                tEof.setDaemon(true);
+                tEof.start();
+
+                Thread tOk = new Thread(() -> {
+                    try (Socket s = okServer.accept()) {
+                        AdbProtocol.Packet p = AdbProtocol.readPacket(s.getInputStream());
+                        if (p.command == AdbProtocol.A_CNXN) {
+                            byte[] banner = "device::ro.product.model=XT2771-1;\0".getBytes(StandardCharsets.UTF_8);
+                            AdbProtocol.writePacket(s.getOutputStream(),
+                                    AdbProtocol.buildPacket(AdbProtocol.A_CNXN, AdbProtocol.CONNECT_VERSION, AdbProtocol.MAXDATA, banner));
+                            Thread.sleep(500);
+                        }
+                    } catch (Exception ignored) {}
+                });
+                tOk.setDaemon(true);
+                tOk.start();
+
+                SocketFactory redirectToEof = redirectSocketFactory(eofPort);
+                SocketFactory redirectToOk = redirectSocketFactory(okPort);
+
+                try (AdbConnection conn = new AdbConnection(
+                        "127.0.0.1", eofPort, kp, null, redirectToEof, redirectToOk, true)) {
+                    conn.connect(3000, 3000);
+                    assertTrue(conn.isConnected(), "connected via fallback socket factory");
+                    assertTrue(conn.getDeviceBanner().contains("XT2771-1"), "received device banner");
+                }
+            }
+        });
+
+        test("AdbConnection: transient first-CNXN EOF retries once and connects", () -> {
+            AdbKeyPair kp = AdbKeyPair.generate("retry@pico");
+            AtomicInteger accepts = new AtomicInteger(0);
+            try (ServerSocket ss = new ServerSocket(0, 5, InetAddress.getByName("127.0.0.1"))) {
+                Thread srv = new Thread(() -> {
+                    for (int i = 0; i < 2; i++) {
+                        try (Socket s = ss.accept()) {
+                            int n = accepts.incrementAndGet();
+                            AdbProtocol.readPacket(s.getInputStream());
+                            if (n == 1) {
+                                // Drop first attempt immediately (simulates adbd tearing down stale transport)
+                                continue;
+                            }
+                            byte[] banner = "device::retry-ok\0".getBytes(StandardCharsets.UTF_8);
+                            AdbProtocol.writePacket(s.getOutputStream(),
+                                    AdbProtocol.buildPacket(AdbProtocol.A_CNXN, AdbProtocol.CONNECT_VERSION, AdbProtocol.MAXDATA, banner));
+                            Thread.sleep(500);
+                        } catch (Exception ignored) {}
+                    }
+                });
+                srv.setDaemon(true);
+                srv.start();
+
+                try (AdbConnection conn = new AdbConnection("127.0.0.1", ss.getLocalPort(), kp)) {
+                    conn.connect(3000, 3000);
+                    assertTrue(conn.isConnected(), "connected after transient retry");
+                    assertEquals(2, accepts.get(), "accepted twice");
+                }
+            }
+        });
+
+        test("AdbConnection: classifies VPN-intercepted EOF and auth-cancelled EOF clearly", () -> {
+            AdbKeyPair kp = AdbKeyPair.generate("diag@pico");
+
+            // Case 1: Persistent early EOF with vpnActiveHint=true
+            try (ServerSocket ss = new ServerSocket(0, 5, InetAddress.getByName("127.0.0.1"))) {
+                Thread srv = new Thread(() -> {
+                    for (int i = 0; i < 2; i++) {
+                        try (Socket s = ss.accept()) {
+                            AdbProtocol.readPacket(s.getInputStream());
+                        } catch (IOException ignored) {}
+                    }
+                });
+                srv.setDaemon(true);
+                srv.start();
+
+                boolean caught = false;
+                try (AdbConnection conn = new AdbConnection(
+                        "127.0.0.1", ss.getLocalPort(), kp, null, SocketFactory.getDefault(), null, true)) {
+                    conn.connect(2000, 2000);
+                } catch (AdbConnection.AdbHandshakeException ex) {
+                    caught = true;
+                    assertEquals(AdbConnection.HandshakeStage.AWAITING_CNXN_OR_AUTH, ex.stage, "vpn eof stage");
+                    assertTrue(ex.getMessage().contains("VPN"), "friendly VPN hint present");
+                    assertTrue(!ex.getMessage().contains("read 0/24"), "no raw read 0/24 leaked");
+                }
+                assertTrue(caught, "expected AdbHandshakeException for VPN EOF");
+            }
+
+            // Case 2: User cancels authorization dialog (EOF after AUTH_RSAPUBLICKEY)
+            try (ServerSocket ss = new ServerSocket(0, 5, InetAddress.getByName("127.0.0.1"))) {
+                Thread srv = new Thread(() -> {
+                    try (Socket s = ss.accept()) {
+                        InputStream in = s.getInputStream();
+                        OutputStream out = s.getOutputStream();
+                        AdbProtocol.readPacket(in); // CNXN
+                        byte[] token = new byte[20];
+                        AdbProtocol.writePacket(out, AdbProtocol.buildAuth(AdbProtocol.AUTH_TOKEN, token));
+                        AdbProtocol.readPacket(in); // AUTH_SIGNATURE
+                        AdbProtocol.writePacket(out, AdbProtocol.buildAuth(AdbProtocol.AUTH_TOKEN, token));
+                        AdbProtocol.readPacket(in); // AUTH_RSAPUBLICKEY
+                        // Close immediately to simulate user tapping Cancel on phone dialog
+                    } catch (IOException ignored) {}
+                });
+                srv.setDaemon(true);
+                srv.start();
+
+                boolean caught = false;
+                try (AdbConnection conn = new AdbConnection("127.0.0.1", ss.getLocalPort(), kp)) {
+                    conn.connect(2000, 2000);
+                } catch (AdbConnection.AdbHandshakeException ex) {
+                    caught = true;
+                    assertEquals(AdbConnection.HandshakeStage.AWAITING_USER_APPROVAL, ex.stage, "auth cancel stage");
+                    assertTrue(ex.getMessage().contains("授权"), "friendly auth cancel hint present");
+                }
+                assertTrue(caught, "expected AdbHandshakeException for auth cancel");
+            }
+        });
+
         System.out.println("");
         System.out.println("UnitTests Summary: " + passed + " passed, " + failed + " failed.");
         if (failed > 0) {
             System.exit(1);
         }
+    }
+
+    private static SocketFactory redirectSocketFactory(final int targetPort) {
+        return new SocketFactory() {
+            @Override
+            public Socket createSocket() {
+                return new Socket() {
+                    @Override
+                    public void connect(SocketAddress endpoint, int timeout) throws IOException {
+                        super.connect(new java.net.InetSocketAddress("127.0.0.1", targetPort), timeout);
+                    }
+                };
+            }
+
+            @Override public Socket createSocket(String host, int port) throws IOException { return new Socket("127.0.0.1", targetPort); }
+            @Override public Socket createSocket(String host, int port, InetAddress localHost, int localPort) throws IOException { return new Socket("127.0.0.1", targetPort, localHost, localPort); }
+            @Override public Socket createSocket(InetAddress host, int port) throws IOException { return new Socket("127.0.0.1", targetPort); }
+            @Override public Socket createSocket(InetAddress address, int port, InetAddress localAddress, int localPort) throws IOException { return new Socket("127.0.0.1", targetPort, localAddress, localPort); }
+        };
     }
 }

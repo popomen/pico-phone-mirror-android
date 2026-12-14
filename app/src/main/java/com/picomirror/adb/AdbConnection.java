@@ -3,11 +3,13 @@ package com.picomirror.adb;
 import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.Closeable;
+import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.util.ArrayList;
@@ -19,14 +21,45 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import javax.net.SocketFactory;
 
 /**
  * Pure-Java multiplexed TCP ADB client connection (ZERO android.* imports).
  *
  * Implements ADB CNXN + RSA AUTH (SIGNATURE -> RSAPUBLICKEY fallback) handshake,
+ * optional Wi-Fi direct SocketFactory + fallback routing, transient EOF retry,
  * full-duplex multiplexed streams, flow control (A_OKAY), and execShell() helper.
  */
 public final class AdbConnection implements Closeable {
+
+    public enum HandshakeStage {
+        CONNECTING_TCP,
+        AWAITING_CNXN_OR_AUTH,
+        AWAITING_SIGNATURE_REPLY,
+        AWAITING_USER_APPROVAL
+    }
+
+    public static final class AdbHandshakeException extends IOException {
+        public final HandshakeStage stage;
+        public final boolean vpnActiveHint;
+        public final boolean triedWifiDirectBypass;
+        public final long tcpConnectMs;
+
+        public AdbHandshakeException(
+                String message,
+                Throwable cause,
+                HandshakeStage stage,
+                boolean vpnActiveHint,
+                boolean triedWifiDirectBypass,
+                long tcpConnectMs
+        ) {
+            super(message, cause);
+            this.stage = stage;
+            this.vpnActiveHint = vpnActiveHint;
+            this.triedWifiDirectBypass = triedWifiDirectBypass;
+            this.tcpConnectMs = tcpConnectMs;
+        }
+    }
 
     public interface AuthListener {
         /**
@@ -44,6 +77,9 @@ public final class AdbConnection implements Closeable {
     private final int port;
     private final AdbKeyPair keyPair;
     private final AuthListener authListener;
+    private final SocketFactory primarySocketFactory;
+    private final SocketFactory fallbackSocketFactory;
+    private final boolean vpnActiveHint;
     private volatile DisconnectListener disconnectListener;
 
     private Socket socket;
@@ -68,10 +104,22 @@ public final class AdbConnection implements Closeable {
     });
 
     public AdbConnection(String host, int port, AdbKeyPair keyPair) {
-        this(host, port, keyPair, null);
+        this(host, port, keyPair, null, null, null, false);
     }
 
     public AdbConnection(String host, int port, AdbKeyPair keyPair, AuthListener authListener) {
+        this(host, port, keyPair, authListener, null, null, false);
+    }
+
+    public AdbConnection(
+            String host,
+            int port,
+            AdbKeyPair keyPair,
+            AuthListener authListener,
+            SocketFactory primarySocketFactory,
+            SocketFactory fallbackSocketFactory,
+            boolean vpnActiveHint
+    ) {
         if (host == null || host.trim().isEmpty()) {
             throw new IllegalArgumentException("host must not be empty");
         }
@@ -85,6 +133,9 @@ public final class AdbConnection implements Closeable {
         this.port = port;
         this.keyPair = keyPair;
         this.authListener = authListener;
+        this.primarySocketFactory = primarySocketFactory != null ? primarySocketFactory : SocketFactory.getDefault();
+        this.fallbackSocketFactory = fallbackSocketFactory;
+        this.vpnActiveHint = vpnActiveHint;
     }
 
     public void setDisconnectListener(DisconnectListener listener) {
@@ -117,6 +168,8 @@ public final class AdbConnection implements Closeable {
 
     /**
      * Connect over TCP and complete ADB CNXN + RSA AUTH handshake.
+     * Supports automatic primary->fallback SocketFactory switching (e.g. Wi-Fi direct bypass when VPN is active)
+     * and one transient retry when adbd drops the first CNXN while tearing down a stale session.
      */
     public void connect(int connectTimeoutMs, int authTimeoutMs) throws IOException, GeneralSecurityException {
         if (closed.get()) {
@@ -126,24 +179,150 @@ public final class AdbConnection implements Closeable {
             return;
         }
 
-        Socket sock = new Socket();
+        List<SocketFactory> candidates = new ArrayList<>(2);
+        candidates.add(primarySocketFactory);
+        if (fallbackSocketFactory != null && fallbackSocketFactory != primarySocketFactory) {
+            candidates.add(fallbackSocketFactory);
+        }
+
+        boolean triedWifiDirect = (primarySocketFactory != SocketFactory.getDefault())
+                || (fallbackSocketFactory != null && fallbackSocketFactory != SocketFactory.getDefault());
+        IOException lastIoError = null;
+        HandshakeStage lastStage = HandshakeStage.CONNECTING_TCP;
+        long lastTcpConnectMs = -1L;
+
         try {
+            for (int idx = 0; idx < candidates.size(); idx++) {
+                SocketFactory sf = candidates.get(idx);
+                // Allow 1 transient retry on the final candidate if adbd kicks an old transport with early EOF
+                int maxAttempts = (idx == candidates.size() - 1) ? 2 : 1;
+
+                for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+                    if (closed.get()) {
+                        throw new IOException("AdbConnection was closed during connect");
+                    }
+                    AttemptResult res = tryConnectWithFactory(sf, connectTimeoutMs, authTimeoutMs);
+                    if (res.success) {
+                        connected.set(true);
+                        readerThread = new Thread(this::readerLoop, "adb-reader-" + host + ":" + port);
+                        readerThread.setDaemon(true);
+                        readerThread.start();
+                        return;
+                    }
+                    if (res.securityError != null) {
+                        throw res.securityError;
+                    }
+                    lastIoError = res.ioError;
+                    lastStage = res.stage;
+                    lastTcpConnectMs = res.tcpConnectMs;
+
+                    // Do not retry if user explicitly cancelled/timed out auth or device requires TLS
+                    if (res.stage == HandshakeStage.AWAITING_USER_APPROVAL || res.nonRetryable) {
+                        throw formatHandshakeException(
+                                lastIoError, lastStage, vpnActiveHint, triedWifiDirect, lastTcpConnectMs);
+                    }
+
+                    // If more attempts remain on this factory, only retry on early EOF (stale adbd handoff)
+                    if (attempt < maxAttempts) {
+                        if (res.stage == HandshakeStage.AWAITING_CNXN_OR_AUTH && res.ioError instanceof EOFException) {
+                            try {
+                                Thread.sleep(350L);
+                            } catch (InterruptedException ie) {
+                                Thread.currentThread().interrupt();
+                                throw new IOException("连接已取消", ie);
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            throw formatHandshakeException(
+                    lastIoError != null ? lastIoError : new IOException("ADB 连接失败"),
+                    lastStage,
+                    vpnActiveHint,
+                    triedWifiDirect,
+                    lastTcpConnectMs
+            );
+        } catch (IOException | GeneralSecurityException e) {
+            close();
+            throw e;
+        }
+    }
+
+    private static final class AttemptResult {
+        final boolean success;
+        final IOException ioError;
+        final GeneralSecurityException securityError;
+        final HandshakeStage stage;
+        final long tcpConnectMs;
+        final boolean nonRetryable;
+
+        private AttemptResult(
+                boolean success,
+                IOException ioError,
+                GeneralSecurityException securityError,
+                HandshakeStage stage,
+                long tcpConnectMs,
+                boolean nonRetryable
+        ) {
+            this.success = success;
+            this.ioError = ioError;
+            this.securityError = securityError;
+            this.stage = stage;
+            this.tcpConnectMs = tcpConnectMs;
+            this.nonRetryable = nonRetryable;
+        }
+
+        static AttemptResult ok() {
+            return new AttemptResult(true, null, null, HandshakeStage.AWAITING_CNXN_OR_AUTH, 0L, false);
+        }
+
+        static AttemptResult fail(IOException err, HandshakeStage stage, long tcpConnectMs, boolean nonRetryable) {
+            return new AttemptResult(false, err, null, stage, tcpConnectMs, nonRetryable);
+        }
+
+        static AttemptResult failSecurity(GeneralSecurityException err, HandshakeStage stage, long tcpConnectMs) {
+            return new AttemptResult(false, null, err, stage, tcpConnectMs, true);
+        }
+    }
+
+    private AttemptResult tryConnectWithFactory(SocketFactory factory, int connectTimeoutMs, int authTimeoutMs) {
+        HandshakeStage stage = HandshakeStage.CONNECTING_TCP;
+        long tcpConnectMs = -1L;
+        Socket sock = null;
+        try {
+            long t0 = System.nanoTime();
+            sock = factory.createSocket();
             sock.connect(new InetSocketAddress(host, port), connectTimeoutMs);
+            tcpConnectMs = Math.max(0L, (System.nanoTime() - t0) / 1_000_000L);
             sock.setTcpNoDelay(true);
+            sock.setKeepAlive(true);
             sock.setSoTimeout(Math.max(connectTimeoutMs, 10_000));
 
-            this.socket = sock;
-            this.rawIn = new BufferedInputStream(sock.getInputStream(), 64 * 1024);
-            this.rawOut = sock.getOutputStream();
+            InputStream in = new BufferedInputStream(sock.getInputStream(), 64 * 1024);
+            OutputStream out = sock.getOutputStream();
+
+            synchronized (writeLock) {
+                if (closed.get()) {
+                    closeQuietly(sock);
+                    return AttemptResult.fail(new IOException("ADB connection closed"), stage, tcpConnectMs, true);
+                }
+                this.socket = sock;
+                this.rawIn = in;
+                this.rawOut = out;
+            }
 
             // Send CNXN
+            stage = HandshakeStage.AWAITING_CNXN_OR_AUTH;
             sendRawPacket(AdbProtocol.buildConnect());
 
             boolean sentSignature = false;
             boolean sentPublicKey = false;
 
             while (true) {
-                AdbProtocol.Packet pkt = AdbProtocol.readPacket(rawIn);
+                AdbProtocol.Packet pkt = AdbProtocol.readPacket(in);
 
                 if (pkt.command == AdbProtocol.A_CNXN) {
                     this.peerVersion = pkt.arg0;
@@ -156,9 +335,11 @@ public final class AdbConnection implements Closeable {
                     if (!sentSignature) {
                         byte[] sig = keyPair.signToken(pkt.payload);
                         sentSignature = true;
+                        stage = HandshakeStage.AWAITING_SIGNATURE_REPLY;
                         sendRawPacket(AdbProtocol.buildAuth(AdbProtocol.AUTH_SIGNATURE, sig));
                     } else if (!sentPublicKey) {
                         sentPublicKey = true;
+                        stage = HandshakeStage.AWAITING_USER_APPROVAL;
                         // Give user time to tap "Allow" on the phone screen
                         sock.setSoTimeout(Math.max(authTimeoutMs, 15_000));
                         if (authListener != null) {
@@ -167,26 +348,110 @@ public final class AdbConnection implements Closeable {
                         sendRawPacket(AdbProtocol.buildAuth(
                                 AdbProtocol.AUTH_RSAPUBLICKEY, keyPair.getAdbPublicKeyPayload()));
                     } else {
-                        throw new IOException("ADB authentication rejected by device");
+                        clearAttemptSocket(sock);
+                        return AttemptResult.fail(
+                                new IOException("手机端拒绝了 ADB 身份认证"),
+                                stage,
+                                tcpConnectMs,
+                                true
+                        );
                     }
                 } else if (pkt.command == AdbProtocol.A_STLS) {
-                    throw new IOException("Device requires ADB TLS (port " + port + " is TLS-only; use tcpip:5555 or pair first)");
+                    clearAttemptSocket(sock);
+                    return AttemptResult.fail(
+                            new IOException("目标端口 " + port + " 需要无线配对 TLS（请先配对或改用 tcpip:5555 端口）"),
+                            stage,
+                            tcpConnectMs,
+                            true
+                    );
                 } else {
-                    throw new IOException("Unexpected ADB handshake command: " + AdbProtocol.commandName(pkt.command));
+                    clearAttemptSocket(sock);
+                    return AttemptResult.fail(
+                            new IOException("收到异常的 ADB 握手指令: " + AdbProtocol.commandName(pkt.command)),
+                            stage,
+                            tcpConnectMs,
+                            true
+                    );
                 }
             }
 
             // Connected! Remove read timeout for multiplexed long-lived streams
             sock.setSoTimeout(0);
-            connected.set(true);
-
-            readerThread = new Thread(this::readerLoop, "adb-reader-" + host + ":" + port);
-            readerThread.setDaemon(true);
-            readerThread.start();
-        } catch (IOException | GeneralSecurityException e) {
-            close();
-            throw e;
+            return AttemptResult.ok();
+        } catch (GeneralSecurityException e) {
+            clearAttemptSocket(sock);
+            return AttemptResult.failSecurity(e, stage, tcpConnectMs);
+        } catch (IOException e) {
+            clearAttemptSocket(sock);
+            return AttemptResult.fail(e, stage, tcpConnectMs, false);
         }
+    }
+
+    private void clearAttemptSocket(Socket sock) {
+        synchronized (writeLock) {
+            if (this.socket == sock) {
+                this.socket = null;
+                this.rawIn = null;
+                this.rawOut = null;
+            }
+        }
+        closeQuietly(sock);
+    }
+
+    private static void closeQuietly(Socket s) {
+        if (s != null) {
+            try {
+                s.close();
+            } catch (IOException ignored) {}
+        }
+    }
+
+    private AdbHandshakeException formatHandshakeException(
+            IOException err,
+            HandshakeStage stage,
+            boolean vpnActive,
+            boolean triedWifiBypass,
+            long tcpConnectMs
+    ) {
+        if (err instanceof AdbHandshakeException) {
+            return (AdbHandshakeException) err;
+        }
+        String rawMsg = err != null && err.getMessage() != null ? err.getMessage() : "";
+        String friendly;
+
+        if (stage == HandshakeStage.AWAITING_USER_APPROVAL) {
+            if (err instanceof SocketTimeoutException) {
+                friendly = "等待手机点击「允许调试」超时，请亮屏解锁手机后重试";
+            } else if (err instanceof EOFException) {
+                friendly = "手机端未完成调试授权（可能点击了取消、弹窗超时或手机处于锁屏状态），请解锁手机后点击「重新连接」并勾选「一律允许」";
+            } else {
+                friendly = "手机端调试授权中断：" + rawMsg;
+            }
+        } else if (stage == HandshakeStage.AWAITING_CNXN_OR_AUTH && err instanceof EOFException) {
+            if (vpnActive) {
+                friendly = "连接在 ADB 握手前被立即断开，疑似被本机 VPN/代理拦截"
+                        + (triedWifiBypass ? "（已尝试 Wi-Fi 直连绕过但 VPN 未放行）" : "")
+                        + "\n\n解决方法：\n"
+                        + "1. 在 VPN/代理软件中将「PicoPhone 镜像」加入分流白名单（绕过代理）\n"
+                        + "2. 或放行局域网 / 100.64.0.0/10 直连，或暂时关闭 VPN 后重试\n"
+                        + "3. 同时确认手机无线 ADB（" + host + ":" + port + "）仍处于开启状态";
+            } else {
+                friendly = "手机端 ADB 未返回握手数据即断开连接（EOF）\n"
+                        + "请确认：\n"
+                        + "1. 手机 IP 与端口（" + host + ":" + port + "）正确且无线调试已开启\n"
+                        + "2. 没有其他设备或电脑正在占用该手机的无线 ADB\n"
+                        + "3. 如果开启了代理/VPN，请将本应用加入绕过列表后点击「重新连接」";
+            }
+        } else if (rawMsg.contains("Connection refused") || rawMsg.contains("ECONNREFUSED")) {
+            friendly = "连接被拒绝：请确认手机 " + host + ":" + port + " 已开启无线 ADB";
+        } else if (err instanceof SocketTimeoutException || rawMsg.contains("timed out") || rawMsg.contains("Timeout")) {
+            friendly = "连接超时：请确认 PICO 与手机处于同一网络"
+                    + (vpnActive ? "，并检查 VPN 是否拦截了局域网流量" : "");
+        } else {
+            friendly = rawMsg.isEmpty() ? ("ADB 连接失败: " + (err != null ? err.getClass().getSimpleName() : "unknown")) : rawMsg;
+        }
+
+        return new AdbHandshakeException(friendly, err, stage, vpnActive, triedWifiBypass, tcpConnectMs);
     }
 
     /**

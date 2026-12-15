@@ -42,8 +42,8 @@ public final class AppLauncherDialog {
         void onOpenBlankVirtualDisplay(String newDisplaySpec, String label);
     }
 
-    private static final String LANDSCAPE_SPEC = "1280x720/240";
-    private static final String PORTRAIT_SPEC = "720x1280/240";
+    public static final String LANDSCAPE_SPEC = "1600x960/320";
+    public static final String PORTRAIT_SPEC = "900x1800/360";
 
     private AppLauncherDialog() {}
 
@@ -95,18 +95,18 @@ public final class AppLauncherDialog {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         presetLp.topMargin = dp(density, 10);
 
-        TextView landscapePreset = makeCompactBtn(context, density, "虚拟副屏桌面 (1280×720)", true);
+        TextView landscapePreset = makeCompactBtn(context, density, "横屏大副屏 (1600×960)", true);
         landscapePreset.setOnClickListener(v -> {
             dialog.dismiss();
             if (listener != null) {
-                listener.onOpenBlankVirtualDisplay(LANDSCAPE_SPEC, "虚拟副屏桌面");
+                listener.onOpenBlankVirtualDisplay(LANDSCAPE_SPEC, "横屏大副屏");
             }
         });
         LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         lp1.rightMargin = dp(density, 6);
         presetRow.addView(landscapePreset, lp1);
 
-        TextView portraitPreset = makeCompactBtn(context, density, "竖屏副屏 (720×1280)", false);
+        TextView portraitPreset = makeCompactBtn(context, density, "竖屏副屏 (900×1800)", false);
         portraitPreset.setOnClickListener(v -> {
             dialog.dismiss();
             if (listener != null) {
@@ -334,15 +334,25 @@ public final class AppLauncherDialog {
         });
         LinearLayout.LayoutParams curLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        curLp.rightMargin = dp(density, 5);
+        curLp.rightMargin = dp(density, 4);
         row.addView(currentBtn, curLp);
 
-        TextView vdBtn = makeRowAction(ctx, density, "副屏新窗", true);
-        vdBtn.setOnClickListener(v -> {
+        TextView portBtn = makeRowAction(ctx, density, "竖屏窗", true);
+        portBtn.setOnClickListener(v -> {
+            dialog.dismiss();
+            if (listener != null) listener.onLaunchInVirtualDisplay(app, PORTRAIT_SPEC);
+        });
+        LinearLayout.LayoutParams portLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        portLp.rightMargin = dp(density, 4);
+        row.addView(portBtn, portLp);
+
+        TextView landBtn = makeRowAction(ctx, density, "横屏窗", true);
+        landBtn.setOnClickListener(v -> {
             dialog.dismiss();
             if (listener != null) listener.onLaunchInVirtualDisplay(app, LANDSCAPE_SPEC);
         });
-        row.addView(vdBtn);
+        row.addView(landBtn);
 
         return row;
     }

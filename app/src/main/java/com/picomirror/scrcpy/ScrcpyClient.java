@@ -278,11 +278,14 @@ public class ScrcpyClient {
                 .append(" tunnel_forward=true");
 
         boolean isCamera = "camera".equalsIgnoreCase(config.videoSource);
+        boolean hasExplicitVirtualSize = !isCamera
+                && config.newDisplay != null
+                && config.newDisplay.contains("x");
 
         if (config.bitRate > 0) {
             sb.append(" video_bit_rate=").append(config.bitRate);
         }
-        if (config.maxSize > 0) {
+        if (config.maxSize > 0 && !hasExplicitVirtualSize) {
             sb.append(" max_size=").append(config.maxSize);
         }
         if (config.maxFps > 0) {

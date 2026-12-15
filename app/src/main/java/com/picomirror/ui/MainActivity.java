@@ -107,7 +107,7 @@ import java.util.regex.Pattern;
  * bidirectional file/album transfer, notification/OTP sync, auto-reconnect, privacy pause,
  * and localhost AI Agent / MCP bridge.
  */
-public final class MainActivity extends Activity implements TextureView.SurfaceTextureListener {
+public class MainActivity extends Activity implements TextureView.SurfaceTextureListener {
     public static final String EXTRA_HOST = "host";
     public static final String EXTRA_PORT = "port";
     public static final String EXTRA_ALIAS = "alias";
@@ -657,6 +657,34 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         return true;
     }
 
+    private static int[] parseVirtualDisplaySize(String newDisplay) {
+        if (newDisplay == null || newDisplay.trim().isEmpty()) return null;
+        String spec = newDisplay.trim();
+        int slash = spec.indexOf('/');
+        if (slash > 0) {
+            spec = spec.substring(0, slash);
+        }
+        int xIdx = spec.indexOf('x');
+        if (xIdx <= 0 || xIdx >= spec.length() - 1) return null;
+        try {
+            int w = Integer.parseInt(spec.substring(0, xIdx).trim());
+            int h = Integer.parseInt(spec.substring(xIdx + 1).trim());
+            if (w > 0 && h > 0) {
+                return new int[] { w, h };
+            }
+        } catch (NumberFormatException ignored) {
+        }
+        return null;
+    }
+
+    private static boolean isLandscapeWindowSpec(String newDisplay, String videoSource) {
+        if ("camera".equalsIgnoreCase(videoSource)) {
+            return true;
+        }
+        int[] wh = parseVirtualDisplaySize(newDisplay);
+        return wh != null && wh[0] > wh[1];
+    }
+
     private void openNewSpatialWindow(
             String host,
             int port,
@@ -670,7 +698,10 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
             showToast("仅无线已连接设备支持打开独立空间副屏窗口");
             return;
         }
-        Intent intent = new Intent(this, MainActivity.class);
+        Class<?> targetActivity = isLandscapeWindowSpec(newDisplay, videoSource)
+                ? LandscapeMirrorActivity.class
+                : MainActivity.class;
+        Intent intent = new Intent(this, targetActivity);
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_DOCUMENT | Intent.FLAG_ACTIVITY_MULTIPLE_TASK);
         intent.putExtra(EXTRA_HOST, host.trim());
         intent.putExtra(EXTRA_PORT, port);
@@ -1426,8 +1457,28 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
                 showToast("无线连接模式下支持新开独立空间副屏窗口");
                 return;
             }
-            openNewSpatialWindow(activeHost, activePort, activeDeviceName + " · 副屏",
-                    "1280x720/240", "", "display", "");
+            PopupMenu vdMenu = new PopupMenu(this, v);
+            vdMenu.getMenu().add(0, 1, 0, "横屏大副屏 (1600×960 宽屏)");
+            vdMenu.getMenu().add(0, 2, 1, "竖屏副屏 (900×1800 手机)");
+            vdMenu.getMenu().add(0, 3, 2, "选择手机应用打开副屏…");
+            vdMenu.setOnMenuItemClickListener(item -> {
+                switch (item.getItemId()) {
+                    case 1:
+                        openNewSpatialWindow(activeHost, activePort, activeDeviceName + " · 横屏副屏",
+                                AppLauncherDialog.LANDSCAPE_SPEC, "", "display", "");
+                        return true;
+                    case 2:
+                        openNewSpatialWindow(activeHost, activePort, activeDeviceName + " · 竖屏副屏",
+                                AppLauncherDialog.PORTRAIT_SPEC, "", "display", "");
+                        return true;
+                    case 3:
+                        openAppLauncherDialog();
+                        return true;
+                    default:
+                        return false;
+                }
+            });
+            vdMenu.show();
         }));
         items.addView(makeRailBtn(R.drawable.ic_bot, "本地 AI 操控桥", v -> openAgentBridgeDialog()));
         items.addView(makeRailBtn(R.drawable.ic_clipboard, "发送剪贴板", v -> sendLocalClipboardToPhone()));
@@ -1632,23 +1683,28 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     private void showProfileOverflowMenu(View anchor, DeviceProfile profile) {
         PopupMenu menu = new PopupMenu(this, anchor);
         menu.getMenu().add(0, 1, 0, "独立画质配置");
-        menu.getMenu().add(0, 2, 1, "副屏新窗 (1280×720)");
-        menu.getMenu().add(0, 3, 2, "无线摄像头模式");
-        menu.getMenu().add(0, 4, 3, "轻监听通知与验证码");
-        menu.getMenu().add(0, 5, 4, "重命名");
-        menu.getMenu().add(0, 6, 5, "删除设备");
+        menu.getMenu().add(0, 2, 1, "横屏大副屏 (1600×960)");
+        menu.getMenu().add(0, 7, 2, "竖屏副屏 (900×1800)");
+        menu.getMenu().add(0, 3, 3, "无线摄像头 (宽屏窗)");
+        menu.getMenu().add(0, 4, 4, "轻监听通知与验证码");
+        menu.getMenu().add(0, 5, 5, "重命名");
+        menu.getMenu().add(0, 6, 6, "删除设备");
         menu.setOnMenuItemClickListener(item -> {
             switch (item.getItemId()) {
                 case 1:
                     openSettingsDialog(profile.host, profile.port, profile.getDisplayName());
                     return true;
                 case 2:
-                    openNewSpatialWindow(profile.host, profile.port, profile.getDisplayName() + " · 副屏",
-                            "1280x720/240", "", "display", "");
+                    openNewSpatialWindow(profile.host, profile.port, profile.getDisplayName() + " · 横屏副屏",
+                            AppLauncherDialog.LANDSCAPE_SPEC, "", "display", "");
+                    return true;
+                case 7:
+                    openNewSpatialWindow(profile.host, profile.port, profile.getDisplayName() + " · 竖屏副屏",
+                            AppLauncherDialog.PORTRAIT_SPEC, "", "display", "");
                     return true;
                 case 3:
-                    startMirrorSession(profile.host, profile.port, profile.getDisplayName(),
-                            "", "", "camera", "back", false);
+                    openNewSpatialWindow(profile.host, profile.port, profile.getDisplayName() + " · 摄像头",
+                            "", "", "camera", "back");
                     return true;
                 case 4:
                     startNotificationSyncClient(profile.host, profile.port, profile.getDisplayName());
@@ -2135,6 +2191,14 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         this.measuredRenderFps = 0;
 
         boolean isCamera = "camera".equals(activeVideoSource);
+        if (isCamera) {
+            phoneBezel.setVideoSize(1280, 720);
+        } else {
+            int[] vdWh = parseVirtualDisplaySize(activeNewDisplay);
+            if (vdWh != null) {
+                phoneBezel.setVideoSize(vdWh[0], vdWh[1]);
+            }
+        }
         String headerName = activeDeviceName;
         if (isCamera) {
             headerName = activeDeviceName + " · 无线摄像头";

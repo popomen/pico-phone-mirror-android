@@ -1,6 +1,6 @@
 # PicoPhone Mirror Native Android App (v2.0.0) — Architecture & Contract
 
-**Package ID:** `com.picomirror.app` (`versionCode=3`, `versionName=2.0.0`)
+**Package ID:** `com.picomirror.app` (`versionCode=4`, `versionName=2.0.1`)
 **Target Platform:** PICO Space Pro (Android 16 / API 36, ARM64), compatible with Android 10+ (API 29+)
 **Language:** Pure Java 17 + Android Framework APIs (zero third-party dependencies — builds on-device in ~5–9s via `aapt2` + `javac` + `d8` + `zipalign` + `apksigner`, while following standard Android Studio `app/src/main/` layout).
 
@@ -40,7 +40,7 @@
   - `DeviceProfile`: saved phone endpoint, optional `customSettings` override, and per-device lock-pattern calibration (`patternYPct`, `patternSizePct`).
   - `DeviceStore`: `SharedPreferences` JSON store (`loadEffectiveSettings`, per-device overrides, `getOrCreateAgentToken()`, `loadPinnedApps()`/`savePinnedApps()`).
 - **`com.picomirror.ui`**:
-  - `MainActivity`: multi-window (`launchMode="standard"`) Hub + spatial Mirror window wiring USB-C, wireless pairing, virtual displays, wireless camera, MP4 recording, voice input, UHID/gamepad, notification/OTP sync, auto-reconnect, privacy pause, and local AI bridge.
+  - `MainActivity` & `LandscapeMirrorActivity`: multi-window (`launchMode="standard"`) PICO spatial windows (`460×880dp` portrait + `1120×680dp` `userLandscape` wide monitor) wiring USB-C, wireless pairing, crisp virtual displays (`1600x960/320` landscape & `900x1800/360` portrait), wireless camera, MP4 recording, voice input, UHID/gamepad, notification/OTP sync, auto-reconnect, privacy pause, and local AI bridge.
   - `PhoneBezelLayout`, `PatternGuideView`, `ImeBarController` (with voice mic button), `SettingsDialog` (global + per-device override), `PairingDialog`, `AppLauncherDialog`, `RemoteFileBrowserDialog`, `AgentBridgeDialog`.
 
 ---

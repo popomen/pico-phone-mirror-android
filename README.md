@@ -92,7 +92,7 @@ cp .env.example .env.local
 ```text
 pico-phone-mirror-android/
 ├── app/src/main/
-│   ├── AndroidManifest.xml               # v2.0.0 (versionCode=3), multi-window standard launchMode
+│   ├── AndroidManifest.xml               # v2.0.1 (versionCode=4), PICO spatial portrait + landscape multi-window
 │   ├── assets/scrcpy-server.jar          # 内置 scrcpy-server 5.1
 │   ├── res/                              # 暗钛毛玻璃主题、24dp 矢量图标、中文文案
 │   └── java/com/picomirror/
@@ -132,6 +132,7 @@ pico-phone-mirror-android/
 │       │   └── DeviceStore.java
 │       └── ui/                           # 空间悬浮窗原生 UI 与功能弹窗
 │           ├── MainActivity.java
+│           ├── LandscapeMirrorActivity.java
 │           ├── PhoneBezelLayout.java
 │           ├── PatternGuideView.java
 │           ├── ImeBarController.java

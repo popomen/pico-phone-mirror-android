@@ -1149,6 +1149,7 @@ public final class UnitTests {
             String vdCmd = new ScrcpyClient(kp, null, 0, vdCfg, null).buildServerCommand("deadbeef");
             assertTrue(vdCmd.contains("new_display=1280x720/240"), "vd new_display arg");
             assertTrue(vdCmd.contains("vd_destroy_content=false"), "vd destroy_content arg");
+            assertTrue(!vdCmd.contains("max_size="), "explicit new_display must not be downscaled by max_size");
             assertTrue(!vdCmd.contains("audio_source="), "default output audio_source omitted");
             assertTrue(!vdCmd.contains("video_source=camera"), "vd not camera");
 

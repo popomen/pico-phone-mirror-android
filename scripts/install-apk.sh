@@ -101,8 +101,8 @@ if command -v rish >/dev/null 2>&1; then
 fi
 
 if [ "$RISH_OK" -eq 1 ]; then
-  echo "[install-apk] Shizuku active! Installing $INSTALL_SOURCE via pm install -r..."
-  rish -c "pm install -r \"$INSTALL_SOURCE\""
+  echo "[install-apk] Shizuku active! Installing $INSTALL_SOURCE via /data/local/tmp & pm install -r..."
+  rish -c "cp \"$INSTALL_SOURCE\" /data/local/tmp/PicoPhoneMirror.apk && pm install -r /data/local/tmp/PicoPhoneMirror.apk && rm -f /data/local/tmp/PicoPhoneMirror.apk"
   echo "[install-apk] Installed $PACKAGE_NAME successfully!"
   if [ "$LAUNCH_AFTER" -eq 1 ]; then
     echo "[install-apk] Launching $MAIN_ACTIVITY..."

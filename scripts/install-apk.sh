@@ -85,16 +85,16 @@ if [ "$APK_PATH" != "$DOWNLOAD_APK" ] && [ -d "$DOWNLOAD_DIR" ] && [ -w "$DOWNLO
   echo "[install-apk] Synced APK to $DOWNLOAD_APK"
 fi
 
-# Attempt silent install via Shizuku (rish) with fast timeout so it never hangs when Shizuku is off
+# Attempt silent install via Shizuku (rish) with </dev/null so ShizukuShellLoader never blocks on piped stdin
 RISH_OK=0
 if command -v rish >/dev/null 2>&1; then
   echo "[install-apk] Checking Shizuku (rish) availability..."
   if command -v timeout >/dev/null 2>&1; then
-    if timeout 4 rish -c "id" >/dev/null 2>&1; then
+    if timeout 6 rish -c "id" </dev/null >/dev/null 2>&1; then
       RISH_OK=1
     fi
   else
-    if rish -c "id" >/dev/null 2>&1; then
+    if rish -c "id" </dev/null >/dev/null 2>&1; then
       RISH_OK=1
     fi
   fi
@@ -102,11 +102,11 @@ fi
 
 if [ "$RISH_OK" -eq 1 ]; then
   echo "[install-apk] Shizuku active! Installing $INSTALL_SOURCE via /data/local/tmp & pm install -r..."
-  rish -c "cp \"$INSTALL_SOURCE\" /data/local/tmp/PicoPhoneMirror.apk && pm install -r /data/local/tmp/PicoPhoneMirror.apk && rm -f /data/local/tmp/PicoPhoneMirror.apk"
+  rish -c "cp \"$INSTALL_SOURCE\" /data/local/tmp/PicoPhoneMirror.apk && pm install -r /data/local/tmp/PicoPhoneMirror.apk && rm -f /data/local/tmp/PicoPhoneMirror.apk" </dev/null
   echo "[install-apk] Installed $PACKAGE_NAME successfully!"
   if [ "$LAUNCH_AFTER" -eq 1 ]; then
     echo "[install-apk] Launching $MAIN_ACTIVITY..."
-    rish -c "am start -n \"$MAIN_ACTIVITY\"" || true
+    rish -c "am start -n \"$MAIN_ACTIVITY\"" </dev/null || true
   fi
   exit 0
 fi

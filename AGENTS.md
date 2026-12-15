@@ -56,7 +56,8 @@ export GIT_CONFIG_NOSYSTEM=1
 ### 开发约束
 
 - **编译参数**：`javac` 必须保持 `-source 17 -target 17`（不要使用 `--release`，因为 Android Framework API 由 `-cp "$ANDROID_JAR"` 提供）。
-- **纯 Java 隔离**：`adb/`（除 `MdnsDiscovery.java`、`WifiDirectNetwork.java`）与 `scrcpy/` 禁止引入 `android.*` 依赖，以保证 `./scripts/run-tests.sh` 可在纯 OpenJDK 下运行。
+- **纯 Java 隔离**：`adb/`（除 `MdnsDiscovery.java`、`WifiDirectNetwork.java`、`UsbAdbTransport.java`）与 `scrcpy/` 禁止引入 `android.*` 依赖，以保证 `./scripts/run-tests.sh` 可在纯 OpenJDK 下运行。
+- **Shizuku (`rish`) 非交互调用**：在脚本或非交互终端调用 `rish -c "..."` 时务必附带 `</dev/null`，否则 `ShizukuShellLoader` 会阻塞等待标准输入关闭直到超时。
 - **线程安全**：`ScrcpyClient.Listener` 所有回调均在后台线程触发，UI 更新必须切回主线程（`Handler(Looper.getMainLooper())`）。
 - **版本更新**：对外功能更新或重要修复按需同步更新 `app/src/main/AndroidManifest.xml` 中的 `android:versionCode` 和 `android:versionName`。
 - **签名一致**：本地保留 `./keystore/picomirror.jks`（已 gitignore），覆盖安装不丢失已配对设备与 ADB RSA 授权；绝不将其提交到 Git。

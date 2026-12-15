@@ -798,7 +798,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         header.setPadding(dp(2), dp(2), dp(2), dp(14));
 
         ImageView logo = new ImageView(this);
-        logo.setImageResource(R.mipmap.ic_launcher);
+        logo.setImageResource(R.mipmap.ic_launcher_round);
         LinearLayout.LayoutParams logoLp = new LinearLayout.LayoutParams(dp(44), dp(44));
         logoLp.rightMargin = dp(12);
         header.addView(logo, logoLp);

@@ -64,9 +64,9 @@ rm -rf "$BUILD_TEST_DIR"/*
 export TMPDIR="$TMP_DIR"
 export JDK_JAVA_OPTIONS="-Duser.home=$HOME -Djava.io.tmpdir=$TMP_DIR"
 
-# Collect all pure-Java adb/ (excluding Android-only MdnsDiscovery.java & WifiDirectNetwork.java), scrcpy/, and tests/
+# Collect all pure-Java adb/ (excluding Android-only MdnsDiscovery.java, WifiDirectNetwork.java & UsbAdbTransport.java), scrcpy/, and tests/
 find "$APP_JAVA_DIR/com/picomirror/adb" "$APP_JAVA_DIR/com/picomirror/scrcpy" "$TESTS_DIR" \
-  -type f -name '*.java' ! -name 'MdnsDiscovery.java' ! -name 'WifiDirectNetwork.java' | sort > "$PROJECT_DIR/build/test-sources.txt"
+  -type f -name '*.java' ! -name 'MdnsDiscovery.java' ! -name 'WifiDirectNetwork.java' ! -name 'UsbAdbTransport.java' | sort > "$PROJECT_DIR/build/test-sources.txt"
 
 echo "[run-tests] Compiling pure-Java sources + tests..."
 javac -encoding UTF-8 -source 17 -target 17 -Xlint:-options -d "$BUILD_TEST_DIR" @"$PROJECT_DIR/build/test-sources.txt"

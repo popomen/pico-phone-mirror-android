@@ -10,6 +10,7 @@ import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
 import android.widget.ImageButton;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
@@ -23,6 +24,7 @@ import com.picomirror.app.R;
 public final class ImeBarController {
     public interface Listener {
         void onSendText(String text, boolean sendEnterAfter);
+        void onVoiceInputRequested();
         void onVisibilityChanged(boolean visible);
     }
 
@@ -67,8 +69,23 @@ public final class ImeBarController {
         });
 
         LinearLayout.LayoutParams editLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        editLp.rightMargin = dp(density, 8);
+        editLp.rightMargin = dp(density, 6);
         this.barView.addView(editText, editLp);
+
+        ImageButton micBtn = new ImageButton(context);
+        micBtn.setImageResource(R.drawable.ic_mic);
+        micBtn.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        micBtn.setBackgroundResource(R.drawable.bg_icon_btn);
+        micBtn.setPadding(dp(density, 8), dp(density, 8), dp(density, 8), dp(density, 8));
+        micBtn.setContentDescription(context.getString(R.string.ime_voice_desc));
+        micBtn.setOnClickListener(v -> {
+            if (listener != null) {
+                listener.onVoiceInputRequested();
+            }
+        });
+        LinearLayout.LayoutParams micLp = new LinearLayout.LayoutParams(dp(density, 40), dp(density, 40));
+        micLp.rightMargin = dp(density, 6);
+        this.barView.addView(micBtn, micLp);
 
         TextView sendBtn = new TextView(context);
         sendBtn.setText(R.string.ime_send);
@@ -137,6 +154,12 @@ public final class ImeBarController {
         editText.clearFocus();
         barView.setVisibility(View.GONE);
         if (listener != null) listener.onVisibilityChanged(false);
+    }
+
+    public void setDraftText(String text) {
+        String value = text == null ? "" : text;
+        editText.setText(value);
+        editText.setSelection(value.length());
     }
 
     public void toggle() {

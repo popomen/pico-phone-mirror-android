@@ -5,9 +5,12 @@
     <string name="hub_saved_title">已保存设备</string>
     <string name="hub_lan_title">局域网自动发现</string>
     <string name="hub_quick_title">快速无线连接</string>
-    <string name="hub_connect_now">立即镜像</string>
+    <string name="hub_usb_title">USB-C 有线直连设备</string>
+    <string name="hub_connect_now">连接</string>
     <string name="hub_refresh">刷新扫描</string>
     <string name="hub_settings">画质与操控设置</string>
+    <string name="hub_pair">无线配对</string>
+    <string name="hub_agent_bridge">本地 AI 桥</string>
     <string name="hub_endpoint_hint">IP:端口（如 192.168.1.100:5555）</string>
     <string name="hub_alias_hint">设备备注名（可选）</string>
     <string name="state_connecting">正在连接手机镜像…</string>
@@ -15,5 +18,8 @@
     <string name="state_disconnected">已断开镜像连接</string>
     <string name="ime_hint">输入中文、英文或 Emoji，点击发送直接输入到手机…</string>
     <string name="ime_send">发送</string>
+    <string name="ime_voice_desc">语音输入</string>
     <string name="pattern_hint">Android 16 保护锁屏画面（黑屏属正常），照下方点阵划动即可解锁</string>
+    <string name="notif_channel_phone_name">手机通知与验证码同步</string>
+    <string name="notif_channel_phone_desc">接收已连接手机的新消息与自动识别的验证码</string>
 </resources>

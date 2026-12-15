@@ -1,11 +1,13 @@
 package com.picomirror.adb;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.math.BigInteger;
+import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -13,15 +15,31 @@ import java.security.GeneralSecurityException;
 import java.security.KeyFactory;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
+import java.security.Principal;
 import java.security.PrivateKey;
 import java.security.PublicKey;
+import java.security.SecureRandom;
+import java.security.Signature;
+import java.security.cert.CertificateFactory;
+import java.security.cert.X509Certificate;
 import java.security.interfaces.RSAPrivateCrtKey;
 import java.security.interfaces.RSAPublicKey;
 import java.security.spec.PKCS8EncodedKeySpec;
 import java.security.spec.RSAPublicKeySpec;
+import java.text.SimpleDateFormat;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.Calendar;
+import java.util.Date;
+import java.util.Locale;
+import java.util.TimeZone;
 import javax.crypto.Cipher;
+import javax.net.ssl.KeyManager;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLEngine;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.X509ExtendedKeyManager;
+import javax.net.ssl.X509ExtendedTrustManager;
 
 /**
  * Pure-Java Android ADB RSA-2048 keypair manager.
@@ -47,6 +65,13 @@ public final class AdbKeyPair {
             0x03, 0x02, 0x1a, 0x05, 0x00, 0x04, 0x14
     };
 
+    // ASN.1 DER AlgorithmIdentifier for sha256WithRSAEncryption (OID 1.2.840.113549.1.1.11) + NULL
+    private static final byte[] SHA256_WITH_RSA_ALG_ID = new byte[] {
+            0x30, 0x0d,
+            0x06, 0x09, 0x2a, (byte) 0x86, 0x48, (byte) 0x86, (byte) 0xf7, 0x0d, 0x01, 0x01, 0x0b,
+            0x05, 0x00
+    };
+
     private static final String PKCS8_HEADER = "-----BEGIN PRIVATE KEY-----";
     private static final String PKCS8_FOOTER = "-----END PRIVATE KEY-----";
     private static final String PKCS1_HEADER = "-----BEGIN RSA PRIVATE KEY-----";
@@ -55,6 +80,7 @@ public final class AdbKeyPair {
     private final RSAPrivateCrtKey privateKey;
     private final RSAPublicKey publicKey;
     private final String comment;
+    private X509Certificate cachedCertificate;
 
     public AdbKeyPair(RSAPrivateCrtKey privateKey, RSAPublicKey publicKey, String comment) {
         if (privateKey == null || publicKey == null) {
@@ -198,6 +224,146 @@ public final class AdbKeyPair {
     }
 
     /**
+     * Alias for {@link #getAdbPublicKeyPayload()} used by ADB wireless pairing PeerInfo.
+     */
+    public byte[] getAdbPublicKeyBytes() {
+        return getAdbPublicKeyPayload();
+    }
+
+    /**
+     * Build (and cache) a minimal valid DER-encoded X.509v3 self-signed certificate
+     * signed with SHA256withRSA using this RSA keypair (pure Java, zero external deps).
+     */
+    public synchronized X509Certificate createSelfSignedCertificate() throws GeneralSecurityException {
+        if (cachedCertificate != null) {
+            return cachedCertificate;
+        }
+
+        // [0] EXPLICIT INTEGER 2 (X.509 v3)
+        byte[] version = new byte[] { (byte) 0xa0, 0x03, 0x02, 0x01, 0x02 };
+
+        // Positive random 63-bit serial number
+        BigInteger serial = new BigInteger(63, new SecureRandom());
+        if (serial.signum() <= 0) {
+            serial = BigInteger.ONE;
+        }
+        byte[] serialDer = derTag(0x02, serial.toByteArray());
+
+        // Issuer & Subject: CN=PicoPhoneMirror
+        byte[] dnDer = derCnName("PicoPhoneMirror");
+
+        // Validity: [now - 1 day, now + 10 years]
+        long now = System.currentTimeMillis();
+        Date notBefore = new Date(now - 24L * 60L * 60L * 1000L);
+        Date notAfter = new Date(now + 10L * 365L * 24L * 60L * 60L * 1000L);
+        byte[] validityDer = derSequence(derTime(notBefore), derTime(notAfter));
+
+        // SubjectPublicKeyInfo (Java RSA PublicKey.getEncoded() is already X.509 SPKI DER)
+        byte[] spkiDer = publicKey.getEncoded();
+
+        byte[] tbsDer = derSequence(
+                version,
+                serialDer,
+                SHA256_WITH_RSA_ALG_ID,
+                dnDer,
+                validityDer,
+                dnDer,
+                spkiDer
+        );
+
+        Signature signer = Signature.getInstance("SHA256withRSA");
+        signer.initSign(privateKey);
+        signer.update(tbsDer);
+        byte[] sigBytes = signer.sign();
+
+        byte[] sigBitString = derBitString(sigBytes);
+        byte[] certDer = derSequence(tbsDer, SHA256_WITH_RSA_ALG_ID, sigBitString);
+
+        CertificateFactory cf = CertificateFactory.getInstance("X.509");
+        cachedCertificate = (X509Certificate) cf.generateCertificate(new ByteArrayInputStream(certDer));
+        return cachedCertificate;
+    }
+
+    /**
+     * Create a client TLS SSLContext authenticated with this keypair's self-signed X.509v3
+     * certificate and a trust-all X509ExtendedTrustManager (ADB TLS authenticates peers
+     * via ADB RSA keys / SPAKE2 rather than public CAs).
+     */
+    public SSLContext createClientSslContext() throws GeneralSecurityException {
+        final X509Certificate cert = createSelfSignedCertificate();
+        final X509Certificate[] chain = new X509Certificate[] { cert };
+        final String clientAlias = "adb";
+
+        X509ExtendedKeyManager keyManager = new X509ExtendedKeyManager() {
+            @Override
+            public String[] getClientAliases(String keyType, Principal[] issuers) {
+                return isRsaKeyType(keyType) ? new String[] { clientAlias } : null;
+            }
+
+            @Override
+            public String chooseClientAlias(String[] keyType, Principal[] issuers, Socket socket) {
+                if (keyType == null || keyType.length == 0) {
+                    return clientAlias;
+                }
+                for (String kt : keyType) {
+                    if (isRsaKeyType(kt)) {
+                        return clientAlias;
+                    }
+                }
+                return null;
+            }
+
+            @Override
+            public String chooseEngineClientAlias(String[] keyType, Principal[] issuers, SSLEngine engine) {
+                return chooseClientAlias(keyType, issuers, null);
+            }
+
+            @Override
+            public String[] getServerAliases(String keyType, Principal[] issuers) {
+                return null;
+            }
+
+            @Override
+            public String chooseServerAlias(String keyType, Principal[] issuers, Socket socket) {
+                return null;
+            }
+
+            @Override
+            public String chooseEngineServerAlias(String keyType, Principal[] issuers, SSLEngine engine) {
+                return null;
+            }
+
+            @Override
+            public X509Certificate[] getCertificateChain(String alias) {
+                return clientAlias.equals(alias) ? chain.clone() : null;
+            }
+
+            @Override
+            public PrivateKey getPrivateKey(String alias) {
+                return clientAlias.equals(alias) ? privateKey : null;
+            }
+
+            private boolean isRsaKeyType(String kt) {
+                return kt == null || kt.toUpperCase(Locale.US).contains("RSA");
+            }
+        };
+
+        X509ExtendedTrustManager trustManager = new X509ExtendedTrustManager() {
+            @Override public void checkClientTrusted(X509Certificate[] c, String authType) {}
+            @Override public void checkServerTrusted(X509Certificate[] c, String authType) {}
+            @Override public void checkClientTrusted(X509Certificate[] c, String authType, Socket socket) {}
+            @Override public void checkServerTrusted(X509Certificate[] c, String authType, Socket socket) {}
+            @Override public void checkClientTrusted(X509Certificate[] c, String authType, SSLEngine engine) {}
+            @Override public void checkServerTrusted(X509Certificate[] c, String authType, SSLEngine engine) {}
+            @Override public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
+        };
+
+        SSLContext sslContext = SSLContext.getInstance("TLS");
+        sslContext.init(new KeyManager[] { keyManager }, new TrustManager[] { trustManager }, new SecureRandom());
+        return sslContext;
+    }
+
+    /**
      * Build the 256-byte PKCS#1 v1.5 block for ADB's 20-byte AUTH_TOKEN:
      * 00 01 [FF ... FF] 00 [15B SHA-1 DigestInfo] [token]
      */
@@ -318,6 +484,57 @@ public final class AdbKeyPair {
         out.write(octHeader, 0, octHeader.length);
         out.write(pkcs1Der, 0, pkcs1Der.length);
         return out.toByteArray();
+    }
+
+    private static byte[] derTag(int tag, byte[] content) {
+        byte[] header = encodeDerTagAndLength(tag, content.length);
+        byte[] out = new byte[header.length + content.length];
+        System.arraycopy(header, 0, out, 0, header.length);
+        System.arraycopy(content, 0, out, header.length, content.length);
+        return out;
+    }
+
+    private static byte[] derSequence(byte[]... items) {
+        int total = 0;
+        for (byte[] item : items) {
+            total += item.length;
+        }
+        byte[] body = new byte[total];
+        int pos = 0;
+        for (byte[] item : items) {
+            System.arraycopy(item, 0, body, pos, item.length);
+            pos += item.length;
+        }
+        return derTag(0x30, body);
+    }
+
+    private static byte[] derBitString(byte[] bits) {
+        byte[] content = new byte[1 + bits.length];
+        content[0] = 0x00; // 0 unused bits
+        System.arraycopy(bits, 0, content, 1, bits.length);
+        return derTag(0x03, content);
+    }
+
+    private static byte[] derCnName(String commonName) {
+        // OID 2.5.4.3 (commonName)
+        byte[] cnOid = new byte[] { 0x06, 0x03, 0x55, 0x04, 0x03 };
+        byte[] cnVal = derTag(0x0c, commonName.getBytes(StandardCharsets.UTF_8));
+        byte[] atv = derSequence(cnOid, cnVal);
+        byte[] rdn = derTag(0x31, atv);
+        return derSequence(rdn);
+    }
+
+    private static byte[] derTime(Date date) {
+        TimeZone utc = TimeZone.getTimeZone("UTC");
+        Calendar cal = Calendar.getInstance(utc, Locale.US);
+        cal.setTime(date);
+        int year = cal.get(Calendar.YEAR);
+        boolean generalized = (year >= 2050 || year < 1950);
+        SimpleDateFormat sdf = new SimpleDateFormat(
+                generalized ? "yyyyMMddHHmmss'Z'" : "yyMMddHHmmss'Z'", Locale.US);
+        sdf.setTimeZone(utc);
+        byte[] ascii = sdf.format(date).getBytes(StandardCharsets.US_ASCII);
+        return derTag(generalized ? 0x18 : 0x17, ascii);
     }
 
     private static byte[] encodeDerTagAndLength(int tag, int length) {

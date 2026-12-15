@@ -1,138 +1,101 @@
-# PicoPhone Mirror Native Android App — Architecture & Contract
+# PicoPhone Mirror Native Android App (v2.0.0) — Architecture & Contract
 
-**Package ID:** `com.picomirror.app`
+**Package ID:** `com.picomirror.app` (`versionCode=3`, `versionName=2.0.0`)
 **Target Platform:** PICO Space Pro (Android 16 / API 36, ARM64), compatible with Android 10+ (API 29+)
-**Language:** Pure Java 17 + Android Framework APIs (zero third-party Gradle bloat — builds on-device in ~5 seconds via `aapt2` + `javac` + `d8` + `apksigner`, AND follows standard Android `app/src/main/` structure for Android Studio).
+**Language:** Pure Java 17 + Android Framework APIs (zero third-party dependencies — builds on-device in ~5–9s via `aapt2` + `javac` + `d8` + `zipalign` + `apksigner`, while following standard Android Studio `app/src/main/` layout).
 
 ---
 
-## 1. Strict Worker Ownership
+## 1. Module Structure & Pure-Java Isolation
 
-- **`backend-core`**:
-  - `app/src/main/java/com/picomirror/adb/**` (`AdbKeyPair.java`, `AdbProtocol.java`, `AdbStream.java`, `AdbConnection.java`, `AdbSyncClient.java`, `MdnsDiscovery.java`)
-  - `app/src/main/java/com/picomirror/scrcpy/**` (`ScrcpyProtocol.java`, `ScrcpyConfig.java`, `ScrcpyClient.java`, `DeviceStateParser.java`)
-- **`media-input`**:
-  - `app/src/main/java/com/picomirror/media/**` (`HardwareVideoDecoder.java`, `NativeAudioPlayer.java`)
-  - `app/src/main/java/com/picomirror/input/**` (`TouchInputController.java`, `AndroidKeyMapper.java`)
-- **`spatial-ui`**:
-  - `app/src/main/AndroidManifest.xml`
-  - `app/src/main/res/**` (drawables, adaptive icons, colors, styles, strings, layouts)
-  - `app/src/main/java/com/picomirror/storage/**` (`DeviceStore.java`, `DeviceProfile.java`, `MirrorSettings.java`)
-  - `app/src/main/java/com/picomirror/ui/**` (`MainActivity.java`, `PhoneBezelLayout.java`, `PatternGuideView.java`, `SettingsDialog.java`, `ImeBarController.java`)
-- **`verifier-ops`**:
-  - `scripts/build-apk.sh`, `scripts/install-apk.sh`
-  - `tests/**` (pure JVM unit tests + live Motorola ADB/scrcpy integration harness)
-  - `README.md`
+- **`com.picomirror.adb`** (pure Java 17 except `MdnsDiscovery`, `WifiDirectNetwork`, `UsbAdbTransport`):
+  - `AdbTransport`: abstract bidirectional stream transport (`Closeable`) for USB-C or custom links.
+  - `AdbProtocol`: 24-byte LE ADB framing (`CNXN`, `AUTH`, `OPEN`, `OKAY`, `WRTE`, `CLSE`, `A_STLS` / `STLS_VERSION = 0x01000000`).
+  - `AdbKeyPair`: RSA-2048 PEM/DER persistence, 524-byte Android pubkey struct, raw PKCS#1 v1.5 CRT signing, cached pure-Java DER X.509v3 self-signed certificate (`SHA256withRSA`, `CN=PicoPhoneMirror`), and client TLS `SSLContext`.
+  - `AdbSpake2`: BoringSSL-compatible SPAKE2 over Ed25519 + HKDF-SHA256 (`"adb pairing_auth aes-128-gcm key"`) + AES-128-GCM for Android 11+ wireless debugging pairing.
+  - `AdbPairingClient`: pure-Java `_adb-tls-pairing._tcp` pairing client (`TLSv1.3` + `KeyingMaterialExporter` `"adb-label\0"` + SPAKE2 + encrypted 8192-byte `PeerInfo`).
+  - `AdbConnection` / `AdbStream`: multiplexed TCP or `AdbTransport` ADB client with automatic `A_STLS` → `TLSv1.3` upgrade (`_adb-tls-connect._tcp`), Wi-Fi direct bypass fallback, transient EOF retry, `execShell`, and `enableTcpip(port, timeoutMs)`.
+  - `AdbSyncClient`: ADB `sync:` client supporting `STAT`, `SEND`, `pushIfNeeded`, `LIST` (`RemoteFile`, skips `.`/`..`, dirs-first + `mtime` desc), and `RECV`.
+  - Android-only: `MdnsDiscovery` (`NsdManager`), `WifiDirectNetwork` (VPN-bypass `SocketFactory`), `UsbAdbTransport` (Android USB Host `0xFF/0x42/0x01` bulk framing).
+- **`com.picomirror.scrcpy`** (100% pure Java 17 — zero `android.*` / `org.json.*` imports):
+  - `ScrcpyConfig`: immutable session config (display, virtual display `new_display`/`vd_destroy_content`, wireless camera `video_source=camera`/`camera_facing`/`camera_size`, audio source `output`/`mic`/`playback`, auto-`launchApp`).
+  - `ScrcpyProtocol`: byte-exact `scrcpy 5.1` wire codecs (touch/scroll/key/text/clipboard/power/rotate/resize/start-app/scan-file, plus UHID `CREATE`/`INPUT`/`DESTROY` and camera `TORCH`/`ZOOM_IN`/`ZOOM_OUT`).
+  - `DeviceStateParser`: Android 10–16 lock/bouncer/pocket/battery/pattern-bounds parser.
+  - `NotificationParser`: Android 10–16 `dumpsys notification --noredact` parser + keyword-gated low-false-positive Chinese/English OTP code extractor.
+  - `RemoteAppInfo`: `pm list packages -3` / `-f` parser with Chinese/global friendly app catalog and segment formatter.
+  - `ScrcpyClient`: session engine supporting TCP / `AdbTransport`, video/audio/control streams, UHID/camera/app control, remote file list/pull/push, screencap PNG, UI hierarchy XML dump, notification polling, and `enableTcpip5555()`.
+  - `NotificationSyncClient`: lightweight no-video TCP ADB companion poller (4s interval, `(key|text)` dedupe) emitting new notifications and OTP alerts.
+  - `LocalAgentBridgeServer`: zero-dependency HTTP/1.1 + MCP JSON-RPC 2.0 server strictly bound to `127.0.0.1` with Bearer / `?token=` authentication.
+- **`com.picomirror.media`**:
+  - `HardwareVideoDecoder`: zero-copy `MediaCodec` (`video/avc`, `video/hevc`, `KEY_LOW_LATENCY=1`) → `Surface` with SPS/PPS caching & clean rotation reconfigure.
+  - `NativeAudioPlayer`: `MediaCodec` (`audio/opus`) + RAW PCM S16LE → low-latency `AudioTrack`.
+  - `StreamMp4Recorder`: zero-reencode `MediaMuxer` MP4 recorder for H.264/H.265 Annex-B video (+ best-effort Opus audio) with pre-record config caching, IDR-aligned start, and `FileDescriptor` Scoped Storage support.
+- **`com.picomirror.input`**:
+  - `TouchInputController`: `MotionEvent` → scrcpy touch/scroll with VR ray anti-jitter deadzone and `Ctrl/Alt` virtual pinch-zoom.
+  - `AndroidKeyMapper`: hardware/Bluetooth keyboard mapping (`Ctrl+C`/`Ctrl+V`/`Esc`).
+  - `UhidKeyboardBridge`: standard 63-byte USB HID Boot Keyboard descriptor (`UHID_KEYBOARD_ID=1`) sending 8-byte HID input reports over scrcpy UHID.
+  - `GamepadInputController`: PICO controller / Bluetooth gamepad thumbstick scrolling (`0.24f` deadzone, 45ms throttle) and button/DPAD navigation.
+- **`com.picomirror.storage`**:
+  - `MirrorSettings`: global & per-device preferences (video/audio/audioSource, anti-jitter, UHID keyboard, auto-reconnect, background privacy pause, notification sync, adaptive quality hint, local AI bridge toggle & port).
+  - `DeviceProfile`: saved phone endpoint, optional `customSettings` override, and per-device lock-pattern calibration (`patternYPct`, `patternSizePct`).
+  - `DeviceStore`: `SharedPreferences` JSON store (`loadEffectiveSettings`, per-device overrides, `getOrCreateAgentToken()`, `loadPinnedApps()`/`savePinnedApps()`).
+- **`com.picomirror.ui`**:
+  - `MainActivity`: multi-window (`launchMode="standard"`) Hub + spatial Mirror window wiring USB-C, wireless pairing, virtual displays, wireless camera, MP4 recording, voice input, UHID/gamepad, notification/OTP sync, auto-reconnect, privacy pause, and local AI bridge.
+  - `PhoneBezelLayout`, `PatternGuideView`, `ImeBarController` (with voice mic button), `SettingsDialog` (global + per-device override), `PairingDialog`, `AppLauncherDialog`, `RemoteFileBrowserDialog`, `AgentBridgeDialog`.
 
 ---
 
 ## 2. Core Inter-Module Java Contracts
 
 ### 2.1 `com.picomirror.scrcpy.ScrcpyConfig`
-Immutable config passed to `ScrcpyClient`:
-- `String host`
-- `int port` (default `5555`)
-- `int maxSize` (`720 | 1080 | 1280 | 1600`, default `1280`)
-- `int maxFps` (`30 | 60 | 90 | 120`, default `60`)
-- `int bitRate` (bps, default `8_000_000`)
-- `String videoCodec` (`"h264"` | `"h265"`, default `"h264"`)
-- `boolean audioEnabled` (default `true`)
-- `String audioCodec` (`"opus"` | `"raw"`, default `"opus"`)
-- `boolean stayAwake` (default `true`)
-- `boolean turnScreenOff` (default `false`)
+Immutable config built via `ScrcpyConfig.builder(host)`:
+- Core: `host`, `port` (`5555`), `maxSize` (`1280`), `maxFps` (`60`), `bitRate` (`8_000_000`), `videoCodec` (`"h264"` | `"h265"`), `audioEnabled` (`true`), `audioCodec` (`"opus"` | `"raw"`), `stayAwake` (`true`), `turnScreenOff` (`false`).
+- v2.0.0 extensions:
+  - `videoSource`: `"display"` (default) | `"camera"`
+  - `cameraFacing`: `"back"` (default) | `"front"`
+  - `cameraSize`: `""` (default) or e.g. `"1280x720"`
+  - `audioSource`: `"output"` (default) | `"mic"` | `"playback"`
+  - `newDisplay`: `""` (default) or e.g. `"1280x720/240"`
+  - `vdDestroyContent`: `true` (default)
+  - `launchApp`: `""` (default) or package name launched via `TYPE_START_APP` once `CONNECTED`
 
 ### 2.2 `com.picomirror.scrcpy.ScrcpyClient`
-Lifecycle & callbacks (all callbacks invoked on background threads — UI must marshal to `Handler(Looper.getMainLooper())`):
+All `Listener` callbacks fire on background threads; UI must marshal to `Handler(Looper.getMainLooper())`.
 
-```java
-public interface Listener {
-    void onStateChanged(State state, String message); // CONNECTING, AUTHORIZING, CONNECTED, DISCONNECTED, ERROR
-    void onVideoMeta(String deviceName, String codec, int width, int height);
-    void onVideoPacket(byte[] data, long ptsUs, boolean isConfig, boolean isKeyFrame);
-    void onAudioMeta(String codec, int sampleRate, int channels);
-    void onAudioPacket(byte[] data, long ptsUs, boolean isConfig);
-    void onClipboard(String text);
-    void onTelemetry(Telemetry telemetry);
-    void onError(String message, boolean fatal);
-}
+- Lifecycle & routing: `setNetworkRoute(primary, fallback, vpnActiveHint)`, `setCustomTransport(AdbTransport)`, `start()`, `stop()`, `buildServerCommand(scid)`.
+- Real-time control (thread-safe, queued):
+  - `sendTouch(...)`, `sendScroll(...)`, `sendKey(...)`, `sendText(...)`, `sendClipboard(text, paste)`, `sendAction(name)`
+  - `startApp(packageName)`
+  - `sendUhidCreate(id, vendorId, productId, name, reportDesc)`, `sendUhidInput(id, data)`, `sendUhidDestroy(id)`
+  - `setCameraTorch(on)`, `cameraZoomIn()`, `cameraZoomOut()`
+  - `pushFile(in, size, remoteFileName, cb)` (uploads to `/sdcard/Download/<safeName>` + `SCAN_FILE`)
+- Blocking ADB utilities (call from background threads):
+  - `listInstalledApps()`, `listRemoteFiles(remoteDir)`, `pullRemoteFile(remotePath, out, cb)`
+  - `pollNotifications()`, `captureScreencapPng()`, `dumpUiHierarchyXml()`, `execShellCommand(cmd, timeoutMs)`, `enableTcpip5555()`
 
-public enum State { IDLE, CONNECTING, AUTHORIZING, CONNECTED, DISCONNECTED, ERROR }
-
-public static final class Telemetry {
-    public final int fps;
-    public final int bitrateKbps;
-    public final int batteryLevel;      // -1 if unknown
-    public final boolean charging;
-    public final boolean screenPower;
-    public final Boolean locked;        // null if unknown
-    public final boolean bouncerOpen;
-    public final boolean pocketMode;
-    public final float patternYPct;     // -1f if unknown, else e.g. 55.6f
-    public final float patternSizePct;  // -1f if unknown, else e.g. 80.0f
-}
-```
-
-Public methods on `ScrcpyClient`:
-- `ScrcpyClient(File keyDir, InputStream serverJarStream, int serverJarSize, ScrcpyConfig config, Listener listener)`
-- `void start()` (starts background threads; pushes `scrcpy-server.jar` if missing/size mismatch; runs `scrcpy-server 5.1`)
-- `void stop()` (idempotent, clean shutdown of streams & TCP socket)
-- `void sendTouch(int action, long pointerId, int x, int y, int width, int height, float pressure, int actionButton, int buttons)`
-- `void sendScroll(int x, int y, int width, int height, float hScroll, float vScroll, int buttons)`
-- `void sendKey(int action, int keycode, int repeat, int metaState)`
-- `void sendText(String text)` (pure ASCII <=300B -> `INJECT_TEXT`, Unicode/Chinese/Emoji -> `SET_CLIPBOARD(paste=true)`)
-- `void sendClipboard(String text, boolean paste)`
-- `void sendAction(String name)` (`"home"`, `"back"`, `"recents"`, `"power"`, `"wake"`, `"sleep"`, `"volume_up"`, `"volume_down"`, `"rotate"`, `"expand_notifications"`, `"collapse_panels"`, `"screen_off"`, `"screen_on"`, `"reset_video"`, `"unlock_bouncer"`)
-- `void pushFile(InputStream in, long size, String remoteFileName, FilePushCallback cb)` (pushes to `/sdcard/Download/<safeName>` + sends `SCAN_FILE`!)
-- `int getVideoWidth()`, `int getVideoHeight()`, `String getDeviceName()`
-
-### 2.3 `com.picomirror.media.HardwareVideoDecoder`
-Zero-copy `MediaCodec` -> `Surface`:
-- `HardwareVideoDecoder(Listener listener)` where `Listener { void onFrameRendered(); void onError(String msg); }`
-- `void setSurface(Surface surface)` (safe to call before or after `configure`)
-- `void configure(String codec, int width, int height)` (`"h264"` -> `video/avc`, `"h265"` -> `video/hevc`; uses `KEY_LOW_LATENCY=1` on API 30+, caches SPS/PPS, reconfigures cleanly on rotation!)
-- `void queuePacket(byte[] data, long ptsUs, boolean isConfig, boolean isKeyFrame)`
-- `void release()`
-
-### 2.4 `com.picomirror.media.NativeAudioPlayer`
-Zero-latency `MediaCodec` (`audio/opus`) + RAW PCM S16LE -> `AudioTrack`:
-- `NativeAudioPlayer()`
-- `void configure(String codec, int sampleRate, int channels)` (`"opus"` | `"raw"` | `"disabled"`)
-- `void queuePacket(byte[] data, long ptsUs, boolean isConfig)`
-- `void setMuted(boolean muted)`
-- `boolean isMuted()`
-- `void release()`
-
-### 2.5 `com.picomirror.input.TouchInputController`
-Maps Android `MotionEvent` on `TextureView` to `ScrcpyClient`:
-- `TouchInputController(View targetView, ScrcpyClient.InputSink sink, RippleListener rippleListener)`
-  (or accepts `ScrcpyClient` directly via `setClient(ScrcpyClient)`)
-- `void setVideoSize(int width, int height)`
-- `void setAntiJitter(boolean enabled, float deadzonePx)`
-- `boolean onTouchEvent(MotionEvent event)`
-- `boolean onGenericMotionEvent(MotionEvent event)` (handles mouse wheel `ACTION_SCROLL`!)
-
-### 2.6 `com.picomirror.input.AndroidKeyMapper`
-- `static boolean handleKeyEvent(KeyEvent event, ScrcpyClient client)` (maps hardware/Bluetooth keyboard events & `Ctrl+V`/`Ctrl+C`/`Esc` to `ScrcpyClient`)
-
-### 2.7 `com.picomirror.adb.MdnsDiscovery`
-- `MdnsDiscovery(Context context, Listener listener)`
-- `interface Listener { void onServicesUpdated(List<DiscoveredDevice> devices); }`
-- `static final class DiscoveredDevice { public final String name, host, type; public final int port; }`
-- `void start()`, `void stop()`, `void refresh()`
+### 2.3 `com.picomirror.scrcpy.LocalAgentBridgeServer`
+Bound strictly to `127.0.0.1:<port>` (default `18765`, token from `DeviceStore.getOrCreateAgentToken()`):
+- Authentication: `Authorization: Bearer <token>` or `?token=<token>` required on all endpoints except `GET /health`.
+- REST endpoints:
+  - `GET /health` → `{"ok":true,"connected":<bool>,"version":"2.0.0"}`
+  - `GET /screen.png`, `GET /ui-tree`, `GET /notifications`
+  - `POST /tap`, `POST /swipe`, `POST /text`, `POST /key`, `POST /app`
+- MCP JSON-RPC 2.0 (`POST /mcp`, protocol `2024-11-05`):
+  - Methods: `initialize`, `ping`, `tools/list`, `tools/call`
+  - Tools: `phone_info`, `phone_screenshot`, `phone_ui_tree`, `phone_tap`, `phone_swipe`, `phone_text`, `phone_action`, `phone_start_app`, `phone_notifications`
 
 ---
 
-## 3. Exact `scrcpy-server 5.1` Protocol Notes (Verified on Android 16)
+## 3. Protocol Notes (`scrcpy-server 5.1` & ADB TLS)
 
-- Server JAR bundled at `app/src/main/assets/scrcpy-server.jar` (copied from `$PREFIX/share/scrcpy/scrcpy-server`, version `5.1`).
-- Launch via ADB `shell:`:
-  `CLASSPATH=/data/local/tmp/scrcpy-server.jar app_process / com.genymobile.scrcpy.Server 5.1 scid=<8-hex> log_level=info tunnel_forward=true ...`
-- Open streams via ADB `localabstract:scrcpy_<8-hex>` (retry opening video stream until 1 dummy byte `0x00` is read, then open audio stream if enabled, then open control stream; read 64B UTF-8 null-padded `deviceName` on video stream!).
-- **Video Stream v5.1**: 4B BE `codecId`, then 12B headers:
-  - `(hdr[0] & 0x80) != 0`: Session Meta (NO payload) -> `width = BE32(4..7)`, `height = BE32(8..11)`
-  - Else: Media Packet -> `bit62 = CONFIG`, `bit61 = KEY_FRAME`, `pts = bits 0..60`, `size = BE32(8..11)` + `size` bytes payload.
-- **Audio Stream v5.1**: 4B BE `codecId` (`0x6f707573` opus, `0x00726177` raw, `0` disabled, `1` error), then 12B headers + `size` bytes payload.
-- **Unlock Bouncer (`unlock_bouncer`)**:
-  - Send `KEYCODE_WAKEUP (224)`, wait `550ms`, poll `locked`/`bouncerOpen`/`pocketMode`.
-  - If `pocketMode == true` (`ProximityFalsingCover` visible), inject smooth right-swipe `(24%->84%, y=84%)` over `380ms` to exit Motorola Pocket Mode, wait `500ms`, send `KEYCODE_MENU (82)`.
-  - Otherwise send `KEYCODE_MENU (82)`, verify `bouncerOpen`, retry once if still not open, and auto-detect `lockPatternView` bounds (`[108,888][972,1752]` -> `yPct=55.6, sizePct=80.0`).
+- **Bundled server**: `app/src/main/assets/scrcpy-server.jar` (`scrcpy-server 5.1`, stored uncompressed via `aapt2 -0 .jar`).
+- **Command generation (`buildServerCommand`)**:
+  - Camera mode (`video_source=camera`): emits `video_source=camera camera_facing=<back|front>` + optional `camera_size=...`, and omits `stay_awake`, `turn_screen_off`, `new_display`, and `vd_destroy_content`.
+  - Virtual display mode: emits `new_display=<w>x<h>/<dpi> vd_destroy_content=<true|false>`.
+  - Audio source: emits `audio_source=mic` or `audio_source=playback` when enabled and non-default.
+- **Video Stream v5.1**: 4B BE `codecId`, then 12B headers (`(hdr[0] & 0x80) != 0` → 12B Session Meta; else Media Packet with `CONFIG` bit 62, `KEY_FRAME` bit 61, 61-bit PTS, 4B BE payload size).
+- **Audio Stream v5.1**: 4B BE `codecId` (`opus`, `raw`, `0` disabled, `1` error) + 12B packet headers.
+- **ADB Wireless Debugging (Android 11+)**:
+  - Pairing (`_adb-tls-pairing._tcp`): TCP → `TLSv1.3` (client X.509v3 cert) → `ExportKeyingMaterial("adb-label\0", 64B)` (API 33+ `SSLSockets.exportKeyingMaterial`) → BoringSSL-compatible SPAKE2-Ed25519 → AES-128-GCM 8192B `PeerInfo` exchange.
+  - Connect (`_adb-tls-connect._tcp`): transparent `A_STLS` reply + `TLSv1.3` socket upgrade inside `AdbConnection`.
+- **Unlock Bouncer (`unlock_bouncer`)**: wakes device (`KEYCODE_WAKEUP`), detects pocket mode (`ProximityFalsingCover`) and swipes right `(24%→84%, y=84%)` if active, sends `KEYCODE_MENU`, and auto-calibrates `lockPatternView` bounds (`yPct`, `sizePct`) persisted per device.

@@ -15,6 +15,9 @@ public final class DeviceProfile {
     public int port;
     public String model;
     public long lastConnectedAt;
+    public MirrorSettings customSettings; // nullable; null means inherit global settings
+    public float patternYPct = -1f;       // < 0 means inherit global default
+    public float patternSizePct = -1f;    // < 0 means inherit global default
 
     public DeviceProfile(String id, String name, String host, int port, String model, long lastConnectedAt) {
         this.id = (id == null || id.isEmpty()) ? UUID.randomUUID().toString() : id;
@@ -43,6 +46,15 @@ public final class DeviceProfile {
         obj.put("port", port);
         obj.put("model", model);
         obj.put("lastConnectedAt", lastConnectedAt);
+        if (customSettings != null) {
+            obj.put("customSettings", customSettings.toJson());
+        }
+        if (patternYPct >= 0f) {
+            obj.put("patternYPct", (double) patternYPct);
+        }
+        if (patternSizePct >= 0f) {
+            obj.put("patternSizePct", (double) patternSizePct);
+        }
         return obj;
     }
 
@@ -50,7 +62,7 @@ public final class DeviceProfile {
         if (obj == null) return null;
         String host = obj.optString("host", "").trim();
         if (host.isEmpty()) return null;
-        return new DeviceProfile(
+        DeviceProfile profile = new DeviceProfile(
                 obj.optString("id", ""),
                 obj.optString("name", ""),
                 host,
@@ -58,5 +70,18 @@ public final class DeviceProfile {
                 obj.optString("model", ""),
                 obj.optLong("lastConnectedAt", 0L)
         );
+        JSONObject customObj = obj.optJSONObject("customSettings");
+        if (customObj != null) {
+            profile.customSettings = MirrorSettings.fromJson(customObj);
+        }
+        double py = obj.optDouble("patternYPct", -1.0);
+        if (!Double.isNaN(py) && py >= 0.0) {
+            profile.patternYPct = (float) py;
+        }
+        double ps = obj.optDouble("patternSizePct", -1.0);
+        if (!Double.isNaN(ps) && ps >= 0.0) {
+            profile.patternSizePct = (float) ps;
+        }
+        return profile;
     }
 }

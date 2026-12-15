@@ -4,21 +4,27 @@ import com.picomirror.adb.AdbConnection;
 import com.picomirror.adb.AdbKeyPair;
 import com.picomirror.adb.AdbStream;
 import com.picomirror.adb.AdbSyncClient;
+import com.picomirror.adb.AdbTransport;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.EOFException;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.util.ArrayDeque;
 import java.util.Deque;
+import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -169,6 +175,7 @@ public class ScrcpyClient {
     private volatile SocketFactory primarySocketFactory;
     private volatile SocketFactory fallbackSocketFactory;
     private volatile boolean vpnActiveHint = false;
+    private volatile AdbTransport customTransport;
 
     private ScheduledExecutorService scheduler;
     private ExecutorService filePushExecutor;
@@ -245,6 +252,13 @@ public class ScrcpyClient {
         this.vpnActiveHint = vpnActiveHint;
     }
 
+    /**
+     * Configure a custom ADB transport (e.g. USB-C direct transport) instead of TCP sockets.
+     */
+    public void setCustomTransport(AdbTransport transport) {
+        this.customTransport = transport;
+    }
+
     public void start() {
         if (!started.compareAndSet(false, true) || stopped.get()) {
             return;
@@ -263,6 +277,8 @@ public class ScrcpyClient {
                 .append(" log_level=info")
                 .append(" tunnel_forward=true");
 
+        boolean isCamera = "camera".equalsIgnoreCase(config.videoSource);
+
         if (config.bitRate > 0) {
             sb.append(" video_bit_rate=").append(config.bitRate);
         }
@@ -277,36 +293,65 @@ public class ScrcpyClient {
         }
         if (!config.audioEnabled) {
             sb.append(" audio=false");
-        } else if (config.audioCodec != null && !"opus".equalsIgnoreCase(config.audioCodec)) {
-            sb.append(" audio_codec=").append(config.audioCodec);
+        } else {
+            if (config.audioCodec != null && !"opus".equalsIgnoreCase(config.audioCodec)) {
+                sb.append(" audio_codec=").append(config.audioCodec);
+            }
+            if ("mic".equalsIgnoreCase(config.audioSource) || "playback".equalsIgnoreCase(config.audioSource)) {
+                sb.append(" audio_source=").append(config.audioSource.toLowerCase(Locale.US));
+            }
         }
-        if (config.stayAwake) {
-            sb.append(" stay_awake=true");
+        if (isCamera) {
+            sb.append(" video_source=camera");
+            sb.append(" camera_facing=").append(config.cameraFacing);
+            if (config.cameraSize != null && !config.cameraSize.isEmpty()) {
+                sb.append(" camera_size=").append(config.cameraSize);
+            }
+        } else {
+            if (config.newDisplay != null && !config.newDisplay.isEmpty()) {
+                sb.append(" new_display=").append(config.newDisplay);
+                sb.append(" vd_destroy_content=").append(config.vdDestroyContent);
+            }
+            if (config.stayAwake) {
+                sb.append(" stay_awake=true");
+            }
         }
         return sb.toString();
     }
 
     private void runConnectAndStart() {
         try {
-            updateState(State.CONNECTING, "正在连接 " + config.host + ":" + config.port + "...");
+            AdbTransport transport = this.customTransport;
+            String displayTarget = (transport != null && transport.getDisplayTarget() != null
+                    && !transport.getDisplayTarget().trim().isEmpty())
+                    ? transport.getDisplayTarget().trim()
+                    : (config.host + ":" + config.port);
+            updateState(State.CONNECTING, "正在连接 " + displayTarget + "...");
 
             AdbKeyPair keyPair = (providedKeyPair != null)
                     ? providedKeyPair
                     : AdbKeyPair.loadOrCreate(keyDir);
 
-            AdbConnection conn = new AdbConnection(
-                    config.host,
-                    config.port,
-                    keyPair,
-                    () -> {
-                        if (!stopped.get()) {
-                            updateState(State.AUTHORIZING, "请在手机屏幕上点击「允许无线调试」");
-                        }
-                    },
-                    primarySocketFactory,
-                    fallbackSocketFactory,
-                    vpnActiveHint
-            );
+            AdbConnection.AuthListener authCb = () -> {
+                if (!stopped.get()) {
+                    String authMsg = (transport != null)
+                            ? "请在手机屏幕上点击「允许 USB 调试」"
+                            : "请在手机屏幕上点击「允许无线调试」";
+                    updateState(State.AUTHORIZING, authMsg);
+                }
+            };
+
+            AdbConnection conn = (transport != null)
+                    ? new AdbConnection(transport, keyPair, authCb)
+                    : new AdbConnection(
+                            config.host,
+                            config.port,
+                            keyPair,
+                            authCb,
+                            primarySocketFactory,
+                            fallbackSocketFactory,
+                            vpnActiveHint
+                    );
             conn.setDisconnectListener(err -> {
                 if (!stopped.get()) {
                     String msg = formatDisconnectError(err);
@@ -369,7 +414,7 @@ public class ScrcpyClient {
             byte[] nameBuf = new byte[ScrcpyProtocol.DEVICE_NAME_FIELD_LENGTH];
             vStream.readFully(nameBuf, 0, nameBuf.length);
             String parsedName = ScrcpyProtocol.parseDeviceName(nameBuf);
-            this.deviceName = parsedName.isEmpty() ? config.host : parsedName;
+            this.deviceName = parsedName.isEmpty() ? displayTarget : parsedName;
 
             if (stopped.get()) return;
 
@@ -379,6 +424,10 @@ public class ScrcpyClient {
 
             updateState(State.CONNECTED, "已连接到 " + this.deviceName);
 
+            if (config.launchApp != null && !config.launchApp.trim().isEmpty()) {
+                enqueueControl(ScrcpyProtocol.serializeStartApp(config.launchApp.trim()));
+            }
+
             if (!config.audioEnabled) {
                 emitAudioMeta("disabled", 48000, 2);
             } else if (aStream != null) {
@@ -386,7 +435,8 @@ public class ScrcpyClient {
                 startThread(() -> audioReadLoop(finalAudioStream), "scrcpy-audio");
             }
 
-            if (config.turnScreenOff) {
+            boolean isCamera = "camera".equalsIgnoreCase(config.videoSource);
+            if (config.turnScreenOff && !isCamera) {
                 this.screenPower = false;
                 enqueueControl(ScrcpyProtocol.serializeSetDisplayPower(false));
             }
@@ -640,8 +690,10 @@ public class ScrcpyClient {
         // Battery poll every 15s (initial immediate run)
         scheduler.scheduleAtFixedRate(this::pollBatteryOnce, 100, 15000, TimeUnit.MILLISECONDS);
 
-        // Lock / bouncer / pocket-mode poll every 2.5s (non-overlapping)
-        scheduler.scheduleAtFixedRate(this::pollLockStateOnce, 250, 2500, TimeUnit.MILLISECONDS);
+        // Lock / bouncer / pocket-mode poll every 2.5s (non-overlapping; skipped in camera mode)
+        if (!"camera".equalsIgnoreCase(config.videoSource)) {
+            scheduler.scheduleAtFixedRate(this::pollLockStateOnce, 250, 2500, TimeUnit.MILLISECONDS);
+        }
     }
 
     private void pollBatteryOnce() {
@@ -794,6 +846,198 @@ public class ScrcpyClient {
     public void sendClipboard(String text, boolean paste) {
         long seq = clipboardSeq.getAndIncrement();
         enqueueControl(ScrcpyProtocol.serializeSetClipboard(seq, text == null ? "" : text, paste));
+    }
+
+    public void startApp(String packageName) {
+        if (packageName == null || packageName.trim().isEmpty() || stopped.get()) {
+            return;
+        }
+        enqueueControl(ScrcpyProtocol.serializeStartApp(packageName.trim()));
+    }
+
+    public void sendUhidCreate(int id, int vendorId, int productId, String name, byte[] reportDesc) {
+        if (stopped.get()) {
+            return;
+        }
+        enqueueControl(ScrcpyProtocol.serializeUhidCreate(id, vendorId, productId, name, reportDesc));
+    }
+
+    public void sendUhidInput(int id, byte[] data) {
+        if (stopped.get() || data == null) {
+            return;
+        }
+        enqueueControl(ScrcpyProtocol.serializeUhidInput(id, data));
+    }
+
+    public void sendUhidDestroy(int id) {
+        if (stopped.get()) {
+            return;
+        }
+        enqueueControl(ScrcpyProtocol.serializeUhidDestroy(id));
+    }
+
+    public void setCameraTorch(boolean on) {
+        if (stopped.get()) {
+            return;
+        }
+        enqueueControl(ScrcpyProtocol.serializeCameraSetTorch(on));
+    }
+
+    public void cameraZoomIn() {
+        if (stopped.get()) {
+            return;
+        }
+        enqueueControl(ScrcpyProtocol.serializeCameraZoomIn());
+    }
+
+    public void cameraZoomOut() {
+        if (stopped.get()) {
+            return;
+        }
+        enqueueControl(ScrcpyProtocol.serializeCameraZoomOut());
+    }
+
+    // =========================================================================
+    // Public ADB Utility API (blocking I/O — call from background thread)
+    // =========================================================================
+
+    private AdbConnection requireConnectedAdb() throws IOException {
+        AdbConnection conn = this.adbConnection;
+        if (stopped.get() || conn == null || !conn.isConnected()) {
+            throw new IOException("设备未连接");
+        }
+        return conn;
+    }
+
+    public List<RemoteAppInfo> listInstalledApps() throws IOException {
+        AdbConnection conn = requireConnectedAdb();
+        String out = conn.execShell("pm list packages -3 2>/dev/null", 8_000);
+        return RemoteAppInfo.parsePackageList(out);
+    }
+
+    public List<AdbSyncClient.RemoteFile> listRemoteFiles(String remoteDir) throws IOException {
+        AdbConnection conn = requireConnectedAdb();
+        String dir = (remoteDir == null || remoteDir.trim().isEmpty()) ? "/sdcard" : remoteDir.trim();
+        return AdbSyncClient.list(conn, dir);
+    }
+
+    public long pullRemoteFile(
+            String remotePath,
+            OutputStream out,
+            AdbSyncClient.ProgressListener cb
+    ) throws IOException {
+        if (remotePath == null || remotePath.trim().isEmpty()) {
+            throw new IllegalArgumentException("remotePath must not be empty");
+        }
+        if (out == null) {
+            throw new IllegalArgumentException("out must not be null");
+        }
+        AdbConnection conn = requireConnectedAdb();
+        return AdbSyncClient.recv(conn, remotePath.trim(), out, cb);
+    }
+
+    public List<NotificationParser.PhoneNotification> pollNotifications() throws IOException {
+        AdbConnection conn = requireConnectedAdb();
+        String raw = conn.execShell(NotificationParser.CMD_DUMPSYS_NOTIFICATION, 5_000);
+        return NotificationParser.parseDumpsysNotification(raw);
+    }
+
+    public byte[] captureScreencapPng() throws IOException {
+        AdbConnection conn = requireConnectedAdb();
+        try {
+            byte[] raw = execBinaryStream(conn, "exec:screencap -p", 10_000);
+            if (isPngHeader(raw)) {
+                return raw;
+            }
+        } catch (IOException ignored) {
+            // Fallback below if exec: service is unavailable
+        }
+
+        String tmpRemote = "/data/local/tmp/pico_cap.png";
+        conn.execShell("screencap -p " + tmpRemote + " 2>/dev/null", 8_000);
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        try {
+            AdbSyncClient.recv(conn, tmpRemote, baos, null);
+        } finally {
+            try {
+                conn.execShell("rm -f " + tmpRemote, 2_000);
+            } catch (IOException ignored) {}
+        }
+        byte[] png = baos.toByteArray();
+        if (!isPngHeader(png)) {
+            throw new IOException("未能获取有效的手机截图数据");
+        }
+        return png;
+    }
+
+    public String dumpUiHierarchyXml() throws IOException {
+        AdbConnection conn = requireConnectedAdb();
+        String cmd = "uiautomator dump /data/local/tmp/pico_ui.xml >/dev/null 2>&1 "
+                + "&& cat /data/local/tmp/pico_ui.xml; "
+                + "rm -f /data/local/tmp/pico_ui.xml";
+        String out = conn.execShell(cmd, 10_000);
+        if (out == null || out.trim().isEmpty()) {
+            return "";
+        }
+        int xmlStart = out.indexOf("<?xml");
+        if (xmlStart < 0) {
+            xmlStart = out.indexOf("<hierarchy");
+        }
+        int xmlEnd = out.lastIndexOf("</hierarchy>");
+        if (xmlStart >= 0 && xmlEnd > xmlStart) {
+            return out.substring(xmlStart, xmlEnd + "</hierarchy>".length());
+        }
+        return out.trim();
+    }
+
+    public String execShellCommand(String cmd, int timeoutMs) throws IOException {
+        if (cmd == null) {
+            throw new IllegalArgumentException("cmd must not be null");
+        }
+        AdbConnection conn = requireConnectedAdb();
+        return conn.execShell(cmd, timeoutMs > 0 ? timeoutMs : 5_000);
+    }
+
+    public String enableTcpip5555() throws IOException {
+        AdbConnection conn = requireConnectedAdb();
+        return conn.enableTcpip(5555, 5_000);
+    }
+
+    private byte[] execBinaryStream(AdbConnection conn, String destination, int timeoutMs) throws IOException {
+        AdbStream stream = conn.open(destination, Math.min(timeoutMs, 5_000));
+        ScheduledFuture<?> watchdog = null;
+        ScheduledExecutorService exec = this.scheduler;
+        if (exec != null && !exec.isShutdown()) {
+            watchdog = exec.schedule(stream::close, Math.max(500, timeoutMs), TimeUnit.MILLISECONDS);
+        }
+        try {
+            InputStream in = stream.getInputStream();
+            ByteArrayOutputStream out = new ByteArrayOutputStream(64 * 1024);
+            byte[] buf = new byte[16 * 1024];
+            int r;
+            while ((r = in.read(buf)) != -1) {
+                out.write(buf, 0, r);
+            }
+            return out.toByteArray();
+        } finally {
+            if (watchdog != null) {
+                watchdog.cancel(false);
+            }
+            stream.close();
+        }
+    }
+
+    private static boolean isPngHeader(byte[] data) {
+        return data != null
+                && data.length > 8
+                && (data[0] & 0xff) == 0x89
+                && data[1] == 0x50
+                && data[2] == 0x4e
+                && data[3] == 0x47
+                && data[4] == 0x0d
+                && data[5] == 0x0a
+                && data[6] == 0x1a
+                && data[7] == 0x0a;
     }
 
     private void sendKeyTap(int keycode) {

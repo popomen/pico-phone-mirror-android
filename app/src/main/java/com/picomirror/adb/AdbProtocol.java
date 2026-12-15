@@ -24,6 +24,8 @@ public final class AdbProtocol {
     public static final int A_WRTE = 0x45545257;
     public static final int A_STLS = 0x534c5453;
 
+    public static final int STLS_VERSION = 0x01000000;
+
     public static final int AUTH_TOKEN = 1;
     public static final int AUTH_SIGNATURE = 2;
     public static final int AUTH_RSAPUBLICKEY = 3;
@@ -117,6 +119,10 @@ public final class AdbProtocol {
 
     public static byte[] buildWrite(int localId, int remoteId, byte[] data, int offset, int length) {
         return buildPacket(A_WRTE, localId, remoteId, data, offset, length);
+    }
+
+    public static byte[] buildStls() {
+        return buildPacket(A_STLS, STLS_VERSION, 0, null);
     }
 
     public static void writePacket(OutputStream out, byte[] packetBytes) throws IOException {

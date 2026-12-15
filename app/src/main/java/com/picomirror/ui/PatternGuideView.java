@@ -55,6 +55,8 @@ public final class PatternGuideView extends FrameLayout {
     private float autoDetectedYPct = -1f;
     private float autoDetectedSizePct = -1f;
     private boolean userCustomized;
+    private String activeDeviceHost = "";
+    private int activeDevicePort = 5555;
 
     private Boolean lockedState = null;
     private boolean bouncerOpen = false;
@@ -153,6 +155,20 @@ public final class PatternGuideView extends FrameLayout {
         else show();
     }
 
+    public void setActiveDevice(String host, int port) {
+        this.activeDeviceHost = host == null ? "" : host.trim();
+        this.activeDevicePort = (port >= 1 && port <= 65535) ? port : 5555;
+        if (!activeDeviceHost.isEmpty()) {
+            this.yPct = clamp(store.getDevicePatternYPct(activeDeviceHost, activeDevicePort), Y_MIN, Y_MAX);
+            this.sizePct = clamp(store.getDevicePatternSizePct(activeDeviceHost, activeDevicePort), SIZE_MIN, SIZE_MAX);
+        } else {
+            this.yPct = clamp(store.getPatternYPct(), Y_MIN, Y_MAX);
+            this.sizePct = clamp(store.getPatternSizePct(), SIZE_MIN, SIZE_MAX);
+        }
+        canvasView.invalidate();
+        positionCalibrationBar();
+    }
+
     public void resetSessionState() {
         lockedState = null;
         bouncerOpen = false;
@@ -228,6 +244,9 @@ public final class PatternGuideView extends FrameLayout {
         this.sizePct = clamp(newSize, SIZE_MIN, SIZE_MAX);
         this.userCustomized = true;
         store.savePatternCalibration(yPct, sizePct, true);
+        if (!activeDeviceHost.isEmpty()) {
+            store.saveDevicePatternCalibration(activeDeviceHost, activeDevicePort, yPct, sizePct);
+        }
         canvasView.invalidate();
         positionCalibrationBar();
     }
@@ -235,6 +254,9 @@ public final class PatternGuideView extends FrameLayout {
     private void resetCalibration() {
         this.userCustomized = false;
         store.resetPatternCalibration();
+        if (!activeDeviceHost.isEmpty()) {
+            store.saveDevicePatternCalibration(activeDeviceHost, activeDevicePort, -1f, -1f);
+        }
         this.yPct = autoDetectedYPct > 0f ? autoDetectedYPct : DeviceStore.DEFAULT_PATTERN_Y_PCT;
         this.sizePct = autoDetectedSizePct > 0f ? autoDetectedSizePct : DeviceStore.DEFAULT_PATTERN_SIZE_PCT;
         canvasView.invalidate();

@@ -19,6 +19,15 @@ public final class MirrorSettings {
     public int tapDeadzoneDp = 6;         // 0..14 dp
     public boolean autoShowPatternGuide = true;
 
+    public String audioSource = "output"; // "output" | "mic" | "playback"
+    public boolean autoReconnect = true;
+    public boolean privacyPauseOnBackground = false;
+    public boolean uhidKeyboard = false;
+    public boolean notificationSync = true;
+    public boolean agentBridgeEnabled = false;
+    public int agentBridgePort = 18765;   // 1024..65535
+    public boolean adaptiveQualityHint = true;
+
     public MirrorSettings copy() {
         MirrorSettings s = new MirrorSettings();
         s.maxSize = this.maxSize;
@@ -32,6 +41,14 @@ public final class MirrorSettings {
         s.antiJitter = this.antiJitter;
         s.tapDeadzoneDp = this.tapDeadzoneDp;
         s.autoShowPatternGuide = this.autoShowPatternGuide;
+        s.audioSource = normalizeAudioSource(this.audioSource);
+        s.autoReconnect = this.autoReconnect;
+        s.privacyPauseOnBackground = this.privacyPauseOnBackground;
+        s.uhidKeyboard = this.uhidKeyboard;
+        s.notificationSync = this.notificationSync;
+        s.agentBridgeEnabled = this.agentBridgeEnabled;
+        s.agentBridgePort = normalizeAgentBridgePort(this.agentBridgePort);
+        s.adaptiveQualityHint = this.adaptiveQualityHint;
         return s;
     }
 
@@ -48,6 +65,14 @@ public final class MirrorSettings {
         o.put("antiJitter", antiJitter);
         o.put("tapDeadzoneDp", tapDeadzoneDp);
         o.put("autoShowPatternGuide", autoShowPatternGuide);
+        o.put("audioSource", normalizeAudioSource(audioSource));
+        o.put("autoReconnect", autoReconnect);
+        o.put("privacyPauseOnBackground", privacyPauseOnBackground);
+        o.put("uhidKeyboard", uhidKeyboard);
+        o.put("notificationSync", notificationSync);
+        o.put("agentBridgeEnabled", agentBridgeEnabled);
+        o.put("agentBridgePort", normalizeAgentBridgePort(agentBridgePort));
+        o.put("adaptiveQualityHint", adaptiveQualityHint);
         return o;
     }
 
@@ -77,6 +102,26 @@ public final class MirrorSettings {
         s.antiJitter = o.optBoolean("antiJitter", s.antiJitter);
         s.tapDeadzoneDp = Math.max(0, Math.min(14, o.optInt("tapDeadzoneDp", s.tapDeadzoneDp)));
         s.autoShowPatternGuide = o.optBoolean("autoShowPatternGuide", s.autoShowPatternGuide);
+
+        s.audioSource = normalizeAudioSource(o.optString("audioSource", s.audioSource));
+        s.autoReconnect = o.optBoolean("autoReconnect", s.autoReconnect);
+        s.privacyPauseOnBackground = o.optBoolean("privacyPauseOnBackground", s.privacyPauseOnBackground);
+        s.uhidKeyboard = o.optBoolean("uhidKeyboard", s.uhidKeyboard);
+        s.notificationSync = o.optBoolean("notificationSync", s.notificationSync);
+        s.agentBridgeEnabled = o.optBoolean("agentBridgeEnabled", s.agentBridgeEnabled);
+        s.agentBridgePort = normalizeAgentBridgePort(o.optInt("agentBridgePort", s.agentBridgePort));
+        s.adaptiveQualityHint = o.optBoolean("adaptiveQualityHint", s.adaptiveQualityHint);
         return s;
+    }
+
+    private static String normalizeAudioSource(String raw) {
+        if ("mic".equals(raw) || "playback".equals(raw)) {
+            return raw;
+        }
+        return "output";
+    }
+
+    private static int normalizeAgentBridgePort(int port) {
+        return (port >= 1024 && port <= 65535) ? port : 18765;
     }
 }

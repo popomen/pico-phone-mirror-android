@@ -6,10 +6,13 @@ import android.content.SharedPreferences;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 
 /**
  * SharedPreferences-backed JSON persistence for saved devices, streaming settings,
@@ -27,6 +30,10 @@ public final class DeviceStore {
     private static final String KEY_PATTERN_Y = "pattern_y_pct";
     private static final String KEY_PATTERN_SIZE = "pattern_size_pct";
     private static final String KEY_PATTERN_CUSTOMIZED = "pattern_customized";
+    private static final String KEY_AGENT_TOKEN = "agent_bridge_token";
+    private static final String KEY_PINNED_APPS = "pinned_apps_json";
+
+    private static final char[] HEX_CHARS = "0123456789abcdef".toCharArray();
 
     private final SharedPreferences prefs;
 
@@ -175,5 +182,143 @@ public final class DeviceStore {
                 .putFloat(KEY_PATTERN_SIZE, DEFAULT_PATTERN_SIZE_PCT)
                 .putBoolean(KEY_PATTERN_CUSTOMIZED, false)
                 .apply();
+    }
+
+    public MirrorSettings loadEffectiveSettings(String host, int port) {
+        DeviceProfile matched = findProfile(loadProfiles(), host, port);
+        if (matched != null && matched.customSettings != null) {
+            return matched.customSettings.copy();
+        }
+        return loadSettings();
+    }
+
+    public boolean hasDeviceCustomSettings(String host, int port) {
+        DeviceProfile matched = findProfile(loadProfiles(), host, port);
+        return matched != null && matched.customSettings != null;
+    }
+
+    public void saveDeviceSettings(String host, int port, MirrorSettings custom) {
+        String cleanHost = (host == null) ? "" : host.trim();
+        if (cleanHost.isEmpty()) {
+            return;
+        }
+        int cleanPort = normalizePort(port);
+        List<DeviceProfile> list = loadProfiles();
+        DeviceProfile matched = findProfile(list, cleanHost, cleanPort);
+        if (matched == null) {
+            if (custom == null) {
+                return;
+            }
+            matched = new DeviceProfile("", "", cleanHost, cleanPort, "", System.currentTimeMillis());
+            list.add(0, matched);
+        }
+        matched.customSettings = (custom == null) ? null : custom.copy();
+        saveProfiles(list);
+    }
+
+    public float getDevicePatternYPct(String host, int port) {
+        DeviceProfile matched = findProfile(loadProfiles(), host, port);
+        if (matched != null && matched.patternYPct >= 0f) {
+            return matched.patternYPct;
+        }
+        return getPatternYPct();
+    }
+
+    public float getDevicePatternSizePct(String host, int port) {
+        DeviceProfile matched = findProfile(loadProfiles(), host, port);
+        if (matched != null && matched.patternSizePct >= 0f) {
+            return matched.patternSizePct;
+        }
+        return getPatternSizePct();
+    }
+
+    public void saveDevicePatternCalibration(String host, int port, float yPct, float sizePct) {
+        String cleanHost = (host == null) ? "" : host.trim();
+        if (cleanHost.isEmpty()) {
+            return;
+        }
+        int cleanPort = normalizePort(port);
+        List<DeviceProfile> list = loadProfiles();
+        DeviceProfile matched = findProfile(list, cleanHost, cleanPort);
+        if (matched != null) {
+            matched.patternYPct = yPct;
+            matched.patternSizePct = sizePct;
+            saveProfiles(list);
+        }
+    }
+
+    public synchronized String getOrCreateAgentToken() {
+        String existing = prefs.getString(KEY_AGENT_TOKEN, "");
+        if (existing != null && existing.length() == 24) {
+            return existing;
+        }
+        byte[] bytes = new byte[12];
+        new SecureRandom().nextBytes(bytes);
+        char[] hex = new char[24];
+        for (int i = 0; i < bytes.length; i++) {
+            int v = bytes[i] & 0xFF;
+            hex[i * 2] = HEX_CHARS[v >>> 4];
+            hex[i * 2 + 1] = HEX_CHARS[v & 0x0F];
+        }
+        String token = new String(hex);
+        prefs.edit().putString(KEY_AGENT_TOKEN, token).apply();
+        return token;
+    }
+
+    public List<String> loadPinnedApps() {
+        List<String> out = new ArrayList<>();
+        String raw = prefs.getString(KEY_PINNED_APPS, "");
+        if (raw == null || raw.isEmpty()) {
+            return out;
+        }
+        try {
+            JSONArray arr = new JSONArray(raw);
+            Set<String> seen = new LinkedHashSet<>();
+            for (int i = 0; i < arr.length(); i++) {
+                String pkg = arr.optString(i, "").trim();
+                if (!pkg.isEmpty() && seen.add(pkg)) {
+                    out.add(pkg);
+                }
+            }
+        } catch (Exception ignored) {
+            // Fall back to empty list on corrupt JSON
+        }
+        return out;
+    }
+
+    public void savePinnedApps(List<String> packages) {
+        JSONArray arr = new JSONArray();
+        if (packages != null) {
+            Set<String> seen = new LinkedHashSet<>();
+            for (String pkg : packages) {
+                if (pkg == null) continue;
+                String clean = pkg.trim();
+                if (!clean.isEmpty() && seen.add(clean)) {
+                    arr.put(clean);
+                }
+            }
+        }
+        prefs.edit().putString(KEY_PINNED_APPS, arr.toString()).apply();
+    }
+
+    private static DeviceProfile findProfile(List<DeviceProfile> list, String host, int port) {
+        if (list == null || host == null) {
+            return null;
+        }
+        String cleanHost = host.trim();
+        if (cleanHost.isEmpty()) {
+            return null;
+        }
+        int cleanPort = normalizePort(port);
+        for (DeviceProfile p : list) {
+            if (p.host.equalsIgnoreCase(cleanHost) && p.port == cleanPort) {
+                return p;
+            }
+        }
+        return null;
+    }
+
+    private static int normalizePort(int port) {
+        return (port >= 1 && port <= 65535) ? port : 5555;
     }
 }

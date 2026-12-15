@@ -1,7 +1,15 @@
 import com.picomirror.adb.AdbConnection;
 import com.picomirror.adb.AdbKeyPair;
+import com.picomirror.adb.AdbPairingClient;
 import com.picomirror.adb.AdbProtocol;
+import com.picomirror.adb.AdbSpake2;
+import com.picomirror.adb.AdbSyncClient;
+import com.picomirror.adb.AdbTransport;
 import com.picomirror.scrcpy.DeviceStateParser;
+import com.picomirror.scrcpy.LocalAgentBridgeServer;
+import com.picomirror.scrcpy.NotificationParser;
+import com.picomirror.scrcpy.RemoteAppInfo;
+import com.picomirror.scrcpy.ScrcpyClient;
 import com.picomirror.scrcpy.ScrcpyConfig;
 import com.picomirror.scrcpy.ScrcpyProtocol;
 
@@ -12,17 +20,41 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.math.BigInteger;
+import java.net.HttpURLConnection;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketAddress;
+import java.net.URI;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.security.GeneralSecurityException;
+import java.security.Principal;
+import java.security.PrivateKey;
+import java.security.SecureRandom;
+import java.security.cert.Certificate;
+import java.security.cert.X509Certificate;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Base64;
+import java.util.Collections;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
 import javax.net.SocketFactory;
+import javax.net.ssl.KeyManager;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLEngine;
+import javax.net.ssl.SSLSocket;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.X509ExtendedKeyManager;
+import javax.net.ssl.X509ExtendedTrustManager;
 
 /**
  * Pure-JVM unit test suite for PicoPhone Mirror native Android core
@@ -664,11 +696,930 @@ public final class UnitTests {
             }
         });
 
+        // ------------------------------------------------------------------
+        // 7. v2.0.0 ADB TLS (A_STLS), X.509v3 cert, SPAKE2, Pairing, Transport & Sync
+        // ------------------------------------------------------------------
+        test("AdbProtocol.buildStls + AdbKeyPair X.509v3 cert verify/caching + AdbConnection TLSv1.3 A_STLS loopback", () -> {
+            byte[] stlsBytes = AdbProtocol.buildStls();
+            assertEquals(24, stlsBytes.length, "A_STLS packet length");
+            AdbProtocol.Packet stlsPkt = AdbProtocol.readPacket(new OneByteInputStream(stlsBytes));
+            assertEquals(AdbProtocol.A_STLS, stlsPkt.command, "A_STLS command");
+            assertEquals(AdbProtocol.STLS_VERSION, stlsPkt.arg0, "A_STLS version");
+            assertEquals(0, stlsPkt.arg1, "A_STLS arg1");
+            assertEquals(0, stlsPkt.dataLength, "A_STLS payload len");
+            assertTrue(stlsPkt.isMagicValid(), "A_STLS magic valid");
+
+            AdbKeyPair clientKp = AdbKeyPair.generate("stls-client@pico");
+            AdbKeyPair serverKp = AdbKeyPair.generate("stls-server@pico");
+
+            X509Certificate cert = clientKp.createSelfSignedCertificate();
+            assertTrue(cert != null, "self-signed cert created");
+            assertEquals(3, cert.getVersion(), "X.509 version 3");
+            assertTrue(cert.getSubjectX500Principal().getName().contains("CN=PicoPhoneMirror"), "cert subject CN");
+            assertEquals(cert.getSubjectX500Principal(), cert.getIssuerX500Principal(), "self-signed issuer == subject");
+            cert.checkValidity();
+            cert.verify(clientKp.getPublicKey());
+            assertTrue(clientKp.createSelfSignedCertificate() == cert, "X.509 certificate must be cached");
+
+            SSLContext serverSslCtx = createServerSslContext(serverKp);
+            AtomicBoolean clientCertVerified = new AtomicBoolean(false);
+            AtomicReference<Throwable> serverErr = new AtomicReference<>();
+
+            try (ServerSocket ss = new ServerSocket(0, 5, InetAddress.getByName("127.0.0.1"))) {
+                Thread srv = new Thread(() -> {
+                    try (Socket raw = ss.accept()) {
+                        AdbProtocol.Packet cnxn = AdbProtocol.readPacket(raw.getInputStream());
+                        assertEquals(AdbProtocol.A_CNXN, cnxn.command, "server received CNXN");
+                        AdbProtocol.writePacket(raw.getOutputStream(), AdbProtocol.buildStls());
+
+                        AdbProtocol.Packet clientStls = AdbProtocol.readPacket(raw.getInputStream());
+                        assertEquals(AdbProtocol.A_STLS, clientStls.command, "server received client STLS");
+
+                        SSLSocket tls = (SSLSocket) serverSslCtx.getSocketFactory()
+                                .createSocket(raw, raw.getInetAddress().getHostAddress(), raw.getPort(), true);
+                        tls.setUseClientMode(false);
+                        tls.setNeedClientAuth(true);
+                        tls.setEnabledProtocols(new String[] { "TLSv1.3" });
+                        tls.startHandshake();
+
+                        Certificate[] peerCerts = tls.getSession().getPeerCertificates();
+                        if (peerCerts != null && peerCerts.length > 0
+                                && Arrays.equals(peerCerts[0].getPublicKey().getEncoded(),
+                                        clientKp.getPublicKey().getEncoded())) {
+                            clientCertVerified.set(true);
+                        }
+
+                        InputStream tIn = tls.getInputStream();
+                        OutputStream tOut = tls.getOutputStream();
+                        byte[] banner = "device::ro.product.model=TLS-Mock;\0".getBytes(StandardCharsets.UTF_8);
+                        AdbProtocol.writePacket(tOut, AdbProtocol.buildPacket(
+                                AdbProtocol.A_CNXN, AdbProtocol.CONNECT_VERSION, AdbProtocol.MAXDATA, banner));
+
+                        // Verify multiplexed shell command works over the upgraded TLSv1.3 stream
+                        AdbProtocol.Packet openPkt = AdbProtocol.readPacket(tIn);
+                        assertEquals(AdbProtocol.A_OPEN, openPkt.command, "TLS open cmd");
+                        int clientLocalId = openPkt.arg0;
+                        AdbProtocol.writePacket(tOut, AdbProtocol.buildOkay(99, clientLocalId));
+                        byte[] reply = "tls-shell-ok\n".getBytes(StandardCharsets.UTF_8);
+                        AdbProtocol.writePacket(tOut, AdbProtocol.buildWrite(99, clientLocalId, reply, 0, reply.length));
+                        AdbProtocol.readPacket(tIn); // client A_OKAY
+                        AdbProtocol.writePacket(tOut, AdbProtocol.buildClose(99, clientLocalId));
+                        Thread.sleep(100);
+                    } catch (Throwable t) {
+                        serverErr.set(t);
+                    }
+                });
+                srv.setDaemon(true);
+                srv.start();
+
+                try (AdbConnection conn = new AdbConnection("127.0.0.1", ss.getLocalPort(), clientKp)) {
+                    conn.connect(4000, 4000);
+                    assertTrue(conn.isConnected(), "connected over A_STLS TLSv1.3");
+                    assertTrue(conn.getDeviceBanner().contains("TLS-Mock"), "received TLS CNXN banner");
+                    String out = conn.execShell("echo tls-shell-ok", 3000);
+                    assertEquals("tls-shell-ok\n", out, "execShell over TLSv1.3");
+                }
+                srv.join(3000);
+                assertTrue(serverErr.get() == null, "TLS server error: " + serverErr.get());
+                assertTrue(clientCertVerified.get(), "TLS server verified client X.509 pubkey");
+            }
+        });
+
+        test("AdbSpake2: Ed25519 round-trip, wrong password mismatch, HKDF-SHA256 & AES-128-GCM tamper rejection", () -> {
+            byte[] cName = "adb pair client\0".getBytes(StandardCharsets.UTF_8);
+            byte[] sName = "adb pair server\0".getBytes(StandardCharsets.UTF_8);
+
+            // 3 independent round-trips with varied passwords
+            String[] passwords = { "123456", "987654-extra-key-material", "000000" };
+            byte[] lastSecret = null;
+            for (String pwStr : passwords) {
+                byte[] pw = pwStr.getBytes(StandardCharsets.UTF_8);
+                AdbSpake2 client = new AdbSpake2(AdbSpake2.ROLE_CLIENT, cName, sName, pw);
+                AdbSpake2 server = new AdbSpake2(AdbSpake2.ROLE_SERVER, sName, cName, pw);
+
+                byte[] cMsg = client.generateMessage();
+                byte[] sMsg = server.generateMessage();
+                assertEquals(32, cMsg.length, "SPAKE2 client msg len");
+                assertEquals(32, sMsg.length, "SPAKE2 server msg len");
+
+                byte[] cSecret = client.processMessage(sMsg);
+                byte[] sSecret = server.processMessage(cMsg);
+                assertEquals(64, cSecret.length, "SPAKE2 client secret len");
+                assertEquals(64, sSecret.length, "SPAKE2 server secret len");
+                assertArrayEquals(cSecret, sSecret, "SPAKE2 client/server 64B secrets must match");
+                lastSecret = cSecret;
+            }
+
+            // Wrong password must produce mismatched secrets
+            AdbSpake2 cBad = new AdbSpake2(AdbSpake2.ROLE_CLIENT, cName, sName, "111111".getBytes(StandardCharsets.UTF_8));
+            AdbSpake2 sBad = new AdbSpake2(AdbSpake2.ROLE_SERVER, sName, cName, "222222".getBytes(StandardCharsets.UTF_8));
+            byte[] cmBad = cBad.generateMessage();
+            byte[] smBad = sBad.generateMessage();
+            assertTrue(!Arrays.equals(cBad.processMessage(smBad), sBad.processMessage(cmBad)),
+                    "Wrong SPAKE2 password must produce mismatched shared secrets");
+
+            // Invalid peer point (y >= p) must fail cleanly
+            AdbSpake2 invalidTest = new AdbSpake2(AdbSpake2.ROLE_CLIENT, cName, sName, "123456".getBytes(StandardCharsets.UTF_8));
+            invalidTest.generateMessage();
+            byte[] invalidPoint = new byte[32];
+            Arrays.fill(invalidPoint, (byte) 0xff);
+            boolean threwInvalid = false;
+            try {
+                invalidTest.processMessage(invalidPoint);
+            } catch (GeneralSecurityException expected) {
+                threwInvalid = true;
+            }
+            assertTrue(threwInvalid, "Invalid Ed25519 point must throw GeneralSecurityException");
+
+            // HKDF-SHA256 verification against independent RFC 5869 calculation
+            byte[] aesKey = AdbSpake2.deriveAes128Key(lastSecret);
+            assertEquals(16, aesKey.length, "HKDF AES-128 key length");
+            Mac extractMac = Mac.getInstance("HmacSHA256");
+            extractMac.init(new SecretKeySpec(new byte[32], "HmacSHA256"));
+            byte[] prk = extractMac.doFinal(lastSecret);
+            Mac expandMac = Mac.getInstance("HmacSHA256");
+            expandMac.init(new SecretKeySpec(prk, "HmacSHA256"));
+            byte[] info = "adb pairing_auth aes-128-gcm key".getBytes(StandardCharsets.UTF_8);
+            byte[] expandIn = concat(info, new byte[] { 0x01 });
+            byte[] expectedKey = Arrays.copyOf(expandMac.doFinal(expandIn), 16);
+            assertArrayEquals(expectedKey, aesKey, "deriveAes128Key must match RFC 5869 HKDF-SHA256");
+
+            // AES-128-GCM round-trip + tamper/sequence rejection
+            byte[] plain = "PicoPhone Mirror PeerInfo 测试 payload".getBytes(StandardCharsets.UTF_8);
+            byte[] cipher0 = AdbSpake2.aesGcmEncrypt(aesKey, 0L, plain);
+            assertEquals(plain.length + 16, cipher0.length, "AES-GCM ciphertext + 16B tag");
+            assertArrayEquals(plain, AdbSpake2.aesGcmDecrypt(aesKey, 0L, cipher0), "AES-GCM seq 0 round-trip");
+
+            byte[] cipher7 = AdbSpake2.aesGcmEncrypt(aesKey, 7L, plain);
+            assertTrue(!Arrays.equals(cipher0, cipher7), "Different sequence numbers must produce distinct nonces");
+            assertArrayEquals(plain, AdbSpake2.aesGcmDecrypt(aesKey, 7L, cipher7), "AES-GCM seq 7 round-trip");
+
+            // Tampered ciphertext must throw GeneralSecurityException
+            byte[] tampered = cipher0.clone();
+            tampered[tampered.length - 1] ^= 0x01;
+            boolean threwTamper = false;
+            try {
+                AdbSpake2.aesGcmDecrypt(aesKey, 0L, tampered);
+            } catch (GeneralSecurityException expected) {
+                threwTamper = true;
+            }
+            assertTrue(threwTamper, "Tampered AES-GCM ciphertext must be rejected");
+
+            // Wrong sequence number must throw GeneralSecurityException
+            boolean threwWrongSeq = false;
+            try {
+                AdbSpake2.aesGcmDecrypt(aesKey, 1L, cipher0);
+            } catch (GeneralSecurityException expected) {
+                threwWrongSeq = true;
+            }
+            assertTrue(threwWrongSeq, "Wrong AES-GCM sequence nonce must be rejected");
+        });
+
+        test("AdbPairingClient.pair: TLSv1.3 loopback with mock KeyingMaterialExporter (success + bad code)", () -> {
+            AdbKeyPair clientKp = AdbKeyPair.generate("pair-client@pico");
+            AdbKeyPair serverKp = AdbKeyPair.generate("pair-server@pico");
+            SSLContext serverSslCtx = createServerSslContext(serverKp);
+
+            byte[] mockEkm = new byte[64];
+            for (int i = 0; i < 64; i++) mockEkm[i] = (byte) (0x30 + i);
+            String pairingCode = "482913";
+
+            // Case 1: Successful pairing
+            AtomicReference<String> serverReceivedPubKey = new AtomicReference<>("");
+            AtomicReference<Throwable> serverErr = new AtomicReference<>();
+            try (ServerSocket ss = new ServerSocket(0, 5, InetAddress.getByName("127.0.0.1"))) {
+                Thread srv = new Thread(() -> {
+                    try (Socket raw = ss.accept()) {
+                        SSLSocket tls = (SSLSocket) serverSslCtx.getSocketFactory()
+                                .createSocket(raw, "127.0.0.1", raw.getPort(), true);
+                        tls.setUseClientMode(false);
+                        tls.setEnabledProtocols(new String[] { "TLSv1.3" });
+                        tls.startHandshake();
+
+                        byte[] pw = concat(pairingCode.getBytes(StandardCharsets.UTF_8), mockEkm);
+                        AdbSpake2 spake = new AdbSpake2(
+                                AdbSpake2.ROLE_SERVER,
+                                "adb pair server\0".getBytes(StandardCharsets.UTF_8),
+                                "adb pair client\0".getBytes(StandardCharsets.UTF_8),
+                                pw
+                        );
+                        byte[] srvMsg = spake.generateMessage();
+
+                        InputStream in = tls.getInputStream();
+                        OutputStream out = tls.getOutputStream();
+
+                        byte[] cliMsg = readPairingPacket(in, AdbPairingClient.PACKET_TYPE_SPAKE2_MSG);
+                        writePairingPacket(out, AdbPairingClient.PACKET_TYPE_SPAKE2_MSG, srvMsg);
+
+                        byte[] aesKey = AdbSpake2.deriveAes128Key(spake.processMessage(cliMsg));
+
+                        byte[] cliEncPeer = readPairingPacket(in, AdbPairingClient.PACKET_TYPE_PEER_INFO);
+                        byte[] cliPeerInfo = AdbSpake2.aesGcmDecrypt(aesKey, 0L, cliEncPeer);
+                        assertEquals(AdbPairingClient.PEER_INFO_SIZE, cliPeerInfo.length, "client PeerInfo 8192B");
+                        assertEquals((byte) AdbPairingClient.PEER_INFO_TYPE_ADB_RSA_PUB_KEY, cliPeerInfo[0], "client PeerInfo type");
+                        int nul = 1;
+                        while (nul < cliPeerInfo.length && cliPeerInfo[nul] != 0) nul++;
+                        serverReceivedPubKey.set(new String(cliPeerInfo, 1, nul - 1, StandardCharsets.UTF_8));
+
+                        byte[] srvPeerInfo = new byte[AdbPairingClient.PEER_INFO_SIZE];
+                        srvPeerInfo[0] = (byte) AdbPairingClient.PEER_INFO_TYPE_ADB_DEVICE_GUID;
+                        byte[] guidBytes = "adb-mock-guid-001\0".getBytes(StandardCharsets.UTF_8);
+                        System.arraycopy(guidBytes, 0, srvPeerInfo, 1, guidBytes.length);
+                        writePairingPacket(out, AdbPairingClient.PACKET_TYPE_PEER_INFO,
+                                AdbSpake2.aesGcmEncrypt(aesKey, 0L, srvPeerInfo));
+                    } catch (Throwable t) {
+                        serverErr.set(t);
+                    }
+                });
+                srv.setDaemon(true);
+                srv.start();
+
+                AtomicBoolean exporterCalled = new AtomicBoolean(false);
+                AdbPairingClient.KeyingMaterialExporter exporter = (sock, label, ctx, len) -> {
+                    assertEquals(AdbPairingClient.EXPORTED_KEY_LABEL, label, "EKM label");
+                    assertEquals(64, len, "EKM length");
+                    exporterCalled.set(true);
+                    return mockEkm.clone();
+                };
+
+                AdbPairingClient.PairingResult res = AdbPairingClient.pair(
+                        "127.0.0.1", ss.getLocalPort(), pairingCode, clientKp, null, exporter, 5000);
+                srv.join(3000);
+                assertTrue(serverErr.get() == null, "pairing server error: " + serverErr.get());
+                assertTrue(exporterCalled.get(), "KeyingMaterialExporter invoked");
+                assertEquals("adb-mock-guid-001", res.peerGuid, "returned peerGuid");
+                assertTrue(serverReceivedPubKey.get().contains(clientKp.getAdbPublicKeyBase64()),
+                        "server decrypted client ADB RSA public key");
+            }
+
+            // Case 2: Wrong pairing code fails GCM decryption with GeneralSecurityException
+            try (ServerSocket ss = new ServerSocket(0, 5, InetAddress.getByName("127.0.0.1"))) {
+                Thread srv = new Thread(() -> {
+                    try (Socket raw = ss.accept()) {
+                        SSLSocket tls = (SSLSocket) serverSslCtx.getSocketFactory()
+                                .createSocket(raw, "127.0.0.1", raw.getPort(), true);
+                        tls.setUseClientMode(false);
+                        tls.setEnabledProtocols(new String[] { "TLSv1.3" });
+                        tls.startHandshake();
+
+                        byte[] pw = concat(pairingCode.getBytes(StandardCharsets.UTF_8), mockEkm);
+                        AdbSpake2 spake = new AdbSpake2(
+                                AdbSpake2.ROLE_SERVER,
+                                "adb pair server\0".getBytes(StandardCharsets.UTF_8),
+                                "adb pair client\0".getBytes(StandardCharsets.UTF_8),
+                                pw
+                        );
+                        byte[] srvMsg = spake.generateMessage();
+                        InputStream in = tls.getInputStream();
+                        OutputStream out = tls.getOutputStream();
+
+                        byte[] cliMsg = readPairingPacket(in, AdbPairingClient.PACKET_TYPE_SPAKE2_MSG);
+                        writePairingPacket(out, AdbPairingClient.PACKET_TYPE_SPAKE2_MSG, srvMsg);
+                        byte[] aesKey = AdbSpake2.deriveAes128Key(spake.processMessage(cliMsg));
+                        readPairingPacket(in, AdbPairingClient.PACKET_TYPE_PEER_INFO);
+
+                        byte[] srvPeerInfo = new byte[AdbPairingClient.PEER_INFO_SIZE];
+                        srvPeerInfo[0] = (byte) AdbPairingClient.PEER_INFO_TYPE_ADB_DEVICE_GUID;
+                        writePairingPacket(out, AdbPairingClient.PACKET_TYPE_PEER_INFO,
+                                AdbSpake2.aesGcmEncrypt(aesKey, 0L, srvPeerInfo));
+                    } catch (Throwable ignored) {}
+                });
+                srv.setDaemon(true);
+                srv.start();
+
+                boolean caughtBadCode = false;
+                try {
+                    AdbPairingClient.pair(
+                            "127.0.0.1", ss.getLocalPort(), "000000", clientKp, null,
+                            (sock, label, ctx, len) -> mockEkm.clone(), 5000);
+                } catch (GeneralSecurityException expected) {
+                    caughtBadCode = true;
+                }
+                assertTrue(caughtBadCode, "Wrong pairing code must fail with GeneralSecurityException");
+            }
+        });
+
+        test("AdbConnection(AdbTransport) + enableTcpip(5555) + AdbSyncClient.list/recv", () -> {
+            AdbKeyPair kp = AdbKeyPair.generate("transport@pico");
+            byte[] fileData = concat(
+                    "Hello from remote phone photo ".getBytes(StandardCharsets.UTF_8),
+                    new byte[4096]
+            );
+            for (int i = 30; i < fileData.length; i++) fileData[i] = (byte) (i & 0xff);
+
+            AtomicReference<Throwable> serverErr = new AtomicReference<>();
+            try (ServerSocket ss = new ServerSocket(0, 5, InetAddress.getByName("127.0.0.1"))) {
+                Thread srv = new Thread(() -> {
+                    try (Socket s = ss.accept()) {
+                        InputStream in = s.getInputStream();
+                        OutputStream out = s.getOutputStream();
+
+                        AdbProtocol.Packet cnxn = AdbProtocol.readPacket(in);
+                        assertEquals(AdbProtocol.A_CNXN, cnxn.command, "transport CNXN");
+                        byte[] banner = "device::ro.product.model=USB-Mock;\0".getBytes(StandardCharsets.UTF_8);
+                        AdbProtocol.writePacket(out, AdbProtocol.buildPacket(
+                                AdbProtocol.A_CNXN, AdbProtocol.CONNECT_VERSION, AdbProtocol.MAXDATA, banner));
+
+                        int nextRemoteId = 100;
+                        while (true) {
+                            AdbProtocol.Packet pkt;
+                            try {
+                                pkt = AdbProtocol.readPacket(in);
+                            } catch (IOException eof) {
+                                break;
+                            }
+                            if (pkt.command == AdbProtocol.A_OPEN) {
+                                int cliLocalId = pkt.arg0;
+                                int remId = nextRemoteId++;
+                                String dest = new String(pkt.payload, StandardCharsets.UTF_8).replace("\0", "");
+                                AdbProtocol.writePacket(out, AdbProtocol.buildOkay(remId, cliLocalId));
+
+                                if ("tcpip:5555".equals(dest)) {
+                                    byte[] msg = "restarting in TCP mode port: 5555\n".getBytes(StandardCharsets.UTF_8);
+                                    AdbProtocol.writePacket(out, AdbProtocol.buildWrite(remId, cliLocalId, msg, 0, msg.length));
+                                    AdbProtocol.readPacket(in); // A_OKAY
+                                    AdbProtocol.writePacket(out, AdbProtocol.buildClose(remId, cliLocalId));
+                                } else if ("sync:".equals(dest)) {
+                                    handleMockSyncStream(in, out, remId, cliLocalId, fileData);
+                                }
+                            }
+                        }
+                    } catch (Throwable t) {
+                        serverErr.set(t);
+                    }
+                });
+                srv.setDaemon(true);
+                srv.start();
+
+                Socket rawClient = new Socket("127.0.0.1", ss.getLocalPort());
+                AdbTransport mockTransport = new AdbTransport() {
+                    @Override public InputStream getInputStream() throws IOException { return rawClient.getInputStream(); }
+                    @Override public OutputStream getOutputStream() throws IOException { return rawClient.getOutputStream(); }
+                    @Override public void setSoTimeout(int timeoutMs) throws IOException { rawClient.setSoTimeout(timeoutMs); }
+                    @Override public boolean supportsTlsUpgrade() { return false; }
+                    @Override public String getDisplayTarget() { return "USB:MockPhone"; }
+                    @Override public void close() throws IOException { rawClient.close(); }
+                };
+
+                try (AdbConnection conn = new AdbConnection(mockTransport, kp, null)) {
+                    conn.connect(3000, 3000);
+                    assertTrue(conn.isConnected(), "connected via custom AdbTransport");
+                    assertEquals("USB:MockPhone", conn.getHost(), "transport display target");
+                    assertTrue(conn.getDeviceBanner().contains("USB-Mock"), "transport device banner");
+
+                    // enableTcpip(5555)
+                    String tcpipResp = conn.enableTcpip(5555, 3000);
+                    assertEquals("restarting in TCP mode port: 5555", tcpipResp, "enableTcpip reply");
+
+                    // AdbSyncClient.list
+                    List<AdbSyncClient.RemoteFile> files = AdbSyncClient.list(conn, "/sdcard/DCIM/Camera/");
+                    assertEquals(3, files.size(), "LIST must skip . and .. and return 3 entries");
+                    assertEquals("SubFolder", files.get(0).name, "directory sorted first");
+                    assertTrue(files.get(0).isDirectory, "SubFolder isDirectory");
+                    assertEquals("/sdcard/DCIM/Camera/SubFolder", files.get(0).fullPath, "normalized dir fullPath");
+                    assertEquals("new.jpg", files.get(1).name, "newer file sorted before older");
+                    assertEquals(2048L, files.get(1).size, "new.jpg size");
+                    assertEquals(false, files.get(1).isDirectory, "new.jpg is not dir");
+                    assertEquals("old.jpg", files.get(2).name, "older file last");
+
+                    // AdbSyncClient.recv (multi-chunk + progress callback)
+                    ByteArrayOutputStream recvOut = new ByteArrayOutputStream();
+                    AtomicLong lastProgress = new AtomicLong(0L);
+                    long received = AdbSyncClient.recv(conn, "/sdcard/DCIM/Camera/new.jpg", recvOut,
+                            (got, total) -> lastProgress.set(got));
+                    assertEquals((long) fileData.length, received, "recv byte count");
+                    assertEquals((long) fileData.length, lastProgress.get(), "recv progress callback");
+                    assertArrayEquals(fileData, recvOut.toByteArray(), "recv payload integrity");
+
+                    // AdbSyncClient.recv FAIL handling
+                    boolean threwFail = false;
+                    try {
+                        AdbSyncClient.recv(conn, "/sdcard/missing.bin", new ByteArrayOutputStream(), null);
+                    } catch (IOException expected) {
+                        threwFail = expected.getMessage() != null && expected.getMessage().contains("No such file");
+                    }
+                    assertTrue(threwFail, "recv FAIL must throw IOException with reason");
+                }
+                srv.join(3000);
+                assertTrue(serverErr.get() == null, "mock transport server error: " + serverErr.get());
+            }
+        });
+
+        // ------------------------------------------------------------------
+        // 8. v2.0.0 ScrcpyConfig, ScrcpyClient.buildServerCommand & ScrcpyProtocol
+        // ------------------------------------------------------------------
+        test("ScrcpyConfig new fields & ScrcpyClient.buildServerCommand (main / virtual display / camera)", () -> {
+            AdbKeyPair kp = AdbKeyPair.generate("cmd-test@pico");
+
+            // Defaults
+            ScrcpyConfig defCfg = ScrcpyConfig.builder("192.168.1.100").build();
+            assertEquals("display", defCfg.videoSource, "default videoSource");
+            assertEquals("back", defCfg.cameraFacing, "default cameraFacing");
+            assertEquals("", defCfg.cameraSize, "default cameraSize");
+            assertEquals("output", defCfg.audioSource, "default audioSource");
+            assertEquals("", defCfg.newDisplay, "default newDisplay");
+            assertEquals(true, defCfg.vdDestroyContent, "default vdDestroyContent");
+            assertEquals("", defCfg.launchApp, "default launchApp");
+
+            // Main display mode with H.265 + playback audio
+            ScrcpyConfig mainCfg = ScrcpyConfig.builder("192.168.1.100")
+                    .videoCodec("h265")
+                    .audioSource("playback")
+                    .stayAwake(true)
+                    .build();
+            ScrcpyClient mainClient = new ScrcpyClient(kp, null, 0, mainCfg, null);
+            String mainCmd = mainClient.buildServerCommand("1234abcd");
+            assertTrue(mainCmd.contains("com.genymobile.scrcpy.Server 5.1 scid=1234abcd"), "main server version+scid");
+            assertTrue(mainCmd.contains("video_codec=h265"), "main h265");
+            assertTrue(mainCmd.contains("audio_source=playback"), "main playback audio");
+            assertTrue(mainCmd.contains("stay_awake=true"), "main stay_awake");
+            assertTrue(!mainCmd.contains("video_source=camera"), "main must not set camera source");
+            assertTrue(!mainCmd.contains("new_display="), "main must not set new_display");
+
+            // Virtual display mode
+            ScrcpyConfig vdCfg = ScrcpyConfig.builder("192.168.1.100")
+                    .newDisplay("1280x720/240")
+                    .vdDestroyContent(false)
+                    .launchApp("com.tencent.mm")
+                    .audioSource("output")
+                    .build();
+            assertEquals("1280x720/240", vdCfg.newDisplay, "vd newDisplay");
+            assertEquals(false, vdCfg.vdDestroyContent, "vd vdDestroyContent");
+            assertEquals("com.tencent.mm", vdCfg.launchApp, "vd launchApp");
+            String vdCmd = new ScrcpyClient(kp, null, 0, vdCfg, null).buildServerCommand("deadbeef");
+            assertTrue(vdCmd.contains("new_display=1280x720/240"), "vd new_display arg");
+            assertTrue(vdCmd.contains("vd_destroy_content=false"), "vd destroy_content arg");
+            assertTrue(!vdCmd.contains("audio_source="), "default output audio_source omitted");
+            assertTrue(!vdCmd.contains("video_source=camera"), "vd not camera");
+
+            // Camera mode (must skip stay_awake and new_display)
+            ScrcpyConfig camCfg = ScrcpyConfig.builder("192.168.1.100")
+                    .videoSource("camera")
+                    .cameraFacing("front")
+                    .cameraSize("1280x720")
+                    .audioSource("mic")
+                    .stayAwake(true)
+                    .newDisplay("1280x720/240")
+                    .build();
+            assertEquals("camera", camCfg.videoSource, "cam videoSource");
+            assertEquals("front", camCfg.cameraFacing, "cam facing");
+            assertEquals("1280x720", camCfg.cameraSize, "cam size");
+            assertEquals("mic", camCfg.audioSource, "cam mic audio");
+            String camCmd = new ScrcpyClient(kp, null, 0, camCfg, null).buildServerCommand("cafebabe");
+            assertTrue(camCmd.contains("video_source=camera"), "cam video_source");
+            assertTrue(camCmd.contains("camera_facing=front"), "cam camera_facing");
+            assertTrue(camCmd.contains("camera_size=1280x720"), "cam camera_size");
+            assertTrue(camCmd.contains("audio_source=mic"), "cam audio_source=mic");
+            assertTrue(!camCmd.contains("stay_awake="), "cam skips stay_awake");
+            assertTrue(!camCmd.contains("new_display="), "cam skips new_display");
+            assertTrue(!camCmd.contains("vd_destroy_content="), "cam skips vd_destroy_content");
+        });
+
+        test("ScrcpyProtocol: UHID (CREATE/INPUT/DESTROY) and Camera (TORCH/ZOOM_IN/ZOOM_OUT) serializers", () -> {
+            byte[] reportDesc = new byte[] { 0x05, 0x01, 0x09, 0x06, (byte) 0xA1, 0x01, (byte) 0xC0 };
+            byte[] create = ScrcpyProtocol.serializeUhidCreate(1, 0x1234, 0x5678, "PicoKB", reportDesc);
+            assertEquals(10 + 6 + reportDesc.length, create.length, "UHID_CREATE len");
+            ByteBuffer cb = ByteBuffer.wrap(create).order(ByteOrder.BIG_ENDIAN);
+            assertEquals((byte) ScrcpyProtocol.TYPE_UHID_CREATE, cb.get(0), "UHID_CREATE type");
+            assertEquals(1, cb.getShort(1) & 0xffff, "UHID_CREATE id");
+            assertEquals(0x1234, cb.getShort(3) & 0xffff, "UHID_CREATE vendorId");
+            assertEquals(0x5678, cb.getShort(5) & 0xffff, "UHID_CREATE productId");
+            assertEquals(6, cb.get(7) & 0xff, "UHID_CREATE nameLen");
+            assertEquals("PicoKB", new String(create, 8, 6, StandardCharsets.UTF_8), "UHID_CREATE name");
+            assertEquals(reportDesc.length, cb.getShort(14) & 0xffff, "UHID_CREATE descLen");
+            assertArrayEquals(reportDesc, Arrays.copyOfRange(create, 16, create.length), "UHID_CREATE reportDesc");
+
+            // UHID name truncation to <= 127 bytes without breaking UTF-8
+            StringBuilder longName = new StringBuilder();
+            for (int i = 0; i < 60; i++) longName.append("键"); // 180 bytes
+            byte[] createTrunc = ScrcpyProtocol.serializeUhidCreate(2, 0, 0, longName.toString(), new byte[0]);
+            int truncLen = createTrunc[7] & 0xff;
+            assertTrue(truncLen <= 127 && truncLen % 3 == 0, "UHID name UTF-8 safe truncation <= 127B");
+
+            byte[] report = new byte[] { 0x02, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00 };
+            byte[] input = ScrcpyProtocol.serializeUhidInput(1, report);
+            assertEquals(5 + 8, input.length, "UHID_INPUT len");
+            ByteBuffer ib = ByteBuffer.wrap(input).order(ByteOrder.BIG_ENDIAN);
+            assertEquals((byte) ScrcpyProtocol.TYPE_UHID_INPUT, ib.get(0), "UHID_INPUT type");
+            assertEquals(1, ib.getShort(1) & 0xffff, "UHID_INPUT id");
+            assertEquals(8, ib.getShort(3) & 0xffff, "UHID_INPUT dataLen");
+            assertArrayEquals(report, Arrays.copyOfRange(input, 5, 13), "UHID_INPUT report");
+
+            assertArrayEquals(new byte[] { (byte) 14, 0x00, 0x01 },
+                    ScrcpyProtocol.serializeUhidDestroy(1), "UHID_DESTROY");
+            assertArrayEquals(new byte[] { (byte) 18, 0x01 },
+                    ScrcpyProtocol.serializeCameraSetTorch(true), "CAMERA_SET_TORCH on");
+            assertArrayEquals(new byte[] { (byte) 18, 0x00 },
+                    ScrcpyProtocol.serializeCameraSetTorch(false), "CAMERA_SET_TORCH off");
+            assertArrayEquals(new byte[] { (byte) 19 },
+                    ScrcpyProtocol.serializeCameraZoomIn(), "CAMERA_ZOOM_IN");
+            assertArrayEquals(new byte[] { (byte) 20 },
+                    ScrcpyProtocol.serializeCameraZoomOut(), "CAMERA_ZOOM_OUT");
+        });
+
+        // ------------------------------------------------------------------
+        // 9. v2.0.0 NotificationParser & RemoteAppInfo
+        // ------------------------------------------------------------------
+        test("NotificationParser: dumpsys parsing & Chinese/English OTP extraction with false-positive rejection", () -> {
+            String dumpsys = "Notification Manager State:\n"
+                    + "  Notification List:\n"
+                    + "    NotificationRecord(0x111111: pkg=com.android.mms user=UserHandle{0} id=101 key=0|com.android.mms|101|null|10001: Notification(channel=sms flags=0x00000010))\n"
+                    + "      postTime=1700000002000\n"
+                    + "      extras={\n"
+                    + "        android.title=String (短信服务)\n"
+                    + "        android.text=String (【示例平台】您的登录验证码是 684219，5分钟内有效。)\n"
+                    + "      }\n"
+                    + "    NotificationRecord(0x222222: pkg=com.tencent.mm user=UserHandle{0} id=202 key=0|com.tencent.mm|202|null|10002: Notification(channel=msg flags=0x00000010))\n"
+                    + "      postTime=1700000005000\n"
+                    + "      extras={\n"
+                    + "        android.title=String (好友)\n"
+                    + "        android.text=SpannableString (晚上一起吃饭吗？\n7点老地方见)\n"
+                    + "      }\n"
+                    + "    NotificationRecord(0x333333: pkg=com.android.systemui user=UserHandle{0} id=1 key=0|com.android.systemui|1|null|1000: Notification(flags=0x00000002))\n"
+                    + "      postTime=1700000009000\n"
+                    + "      extras={\n"
+                    + "        android.title=String (正在充电)\n"
+                    + "        android.text=String (电量 88%)\n"
+                    + "      }\n"
+                    + "    NotificationRecord(0x444444: pkg=com.example.music user=UserHandle{0} id=3 key=0|com.example.music|3|null|10055: Notification(flags=0x00000042))\n"
+                    + "      postTime=1700000008000\n"
+                    + "      extras={\n"
+                    + "        android.title=String (正在播放)\n"
+                    + "        android.text=String (轻音乐)\n"
+                    + "      }\n"
+                    + "  Historical Notifications:\n"
+                    + "    NotificationRecord(0x999999: pkg=com.android.mms user=UserHandle{0} id=999 key=0|com.android.mms|999|null|10001: Notification(flags=0x0))\n"
+                    + "      postTime=1700000099000\n"
+                    + "      extras={\n"
+                    + "        android.title=String (历史短信)\n"
+                    + "        android.text=String (旧验证码 111222)\n"
+                    + "      }\n";
+
+            List<NotificationParser.PhoneNotification> list = NotificationParser.parseDumpsysNotification(dumpsys);
+            assertEquals(2, list.size(), "must keep 2 active non-noise records and stop before Historical section");
+            // Sorted descending by postTime
+            assertEquals("com.tencent.mm", list.get(0).packageName, "newest notification first");
+            assertTrue(list.get(0).text.contains("7点老地方见"), "multiline SpannableString parsed");
+            assertEquals("", list.get(0).otpCode, "chat message has no OTP");
+
+            assertEquals("com.android.mms", list.get(1).packageName, "second notification is SMS");
+            assertEquals("684219", list.get(1).otpCode, "SMS OTP extracted");
+
+            // OTP extraction edge cases
+            assertEquals("504921", NotificationParser.extractOtpCode(
+                    "银行提醒", "您尾号8812的银行卡于2026年03月15日申请动态码：504921，客服热线400-800-1234"),
+                    "Chinese OTP ignoring card tail, year, and hotline");
+            assertEquals("654321", NotificationParser.extractOtpCode(
+                    "Google", "Your verification code is G-654321. Do not share."),
+                    "English OTP with letter-hyphen prefix");
+            assertEquals("7391", NotificationParser.extractOtpCode(
+                    "Security Passcode", "Use 7391 to sign in within 5 minutes"),
+                    "Keyword in title + 4-digit code in body");
+
+            // False-positive rejection
+            assertEquals("", NotificationParser.extractOtpCode("系统通知", "2026年度验证码服务升级公告"),
+                    "must reject year 2026");
+            assertEquals("", NotificationParser.extractOtpCode("客服", "验证码发送失败，请致电 400-888-9999 或 010-66668888"),
+                    "must reject hyphenated phone/hotline numbers");
+            assertEquals("", NotificationParser.extractOtpCode("支付", "确认码订单金额 ￥1999 元"),
+                    "must reject currency amounts");
+            assertEquals("", NotificationParser.extractOtpCode("快递", "包裹已放入丰巢柜，取件柜编号 849201"),
+                    "must reject digits when no OTP keyword is present");
+        });
+
+        test("RemoteAppInfo.parsePackageList: known app mapping, fallback formatting, dedup & sort", () -> {
+            String pmOut = "package:com.example.my_notes.android\n"
+                    + "package:com.tencent.mm\n"
+                    + "package:/data/app/~~abc/tv.danmaku.bili/base.apk=tv.danmaku.bili\n"
+                    + "package:com.tencent.mm\n"
+                    + "package:com.android.chrome\n"
+                    + "package:invalidpkg\n"
+                    + "random noise line\n";
+
+            List<RemoteAppInfo> apps = RemoteAppInfo.parsePackageList(pmOut);
+            assertEquals(4, apps.size(), "4 unique valid packages parsed");
+
+            // Known apps come before unknown apps
+            boolean sawUnknown = false;
+            boolean foundWechat = false;
+            boolean foundBili = false;
+            boolean foundChrome = false;
+            boolean foundNotes = false;
+            for (RemoteAppInfo app : apps) {
+                if ("com.tencent.mm".equals(app.packageName)) {
+                    assertEquals("微信", app.label, "WeChat label");
+                    assertTrue(!sawUnknown, "known app sorted before unknown");
+                    foundWechat = true;
+                } else if ("tv.danmaku.bili".equals(app.packageName)) {
+                    assertEquals("哔哩哔哩", app.label, "Bilibili label (-f format)");
+                    assertTrue(!sawUnknown, "known app sorted before unknown");
+                    foundBili = true;
+                } else if ("com.android.chrome".equals(app.packageName)) {
+                    assertEquals("Chrome", app.label, "Chrome label");
+                    assertTrue(!sawUnknown, "known app sorted before unknown");
+                    foundChrome = true;
+                } else if ("com.example.my_notes.android".equals(app.packageName)) {
+                    assertEquals("My Notes", app.label, "fallback segment formatting");
+                    sawUnknown = true;
+                    foundNotes = true;
+                }
+            }
+            assertTrue(foundWechat && foundBili && foundChrome && foundNotes, "all expected apps present");
+        });
+
+        // ------------------------------------------------------------------
+        // 10. v2.0.0 LocalAgentBridgeServer live 127.0.0.1 HTTP/1.1 + MCP test
+        // ------------------------------------------------------------------
+        test("LocalAgentBridgeServer: 127.0.0.1 /health, Bearer auth, REST (/tap /text /notifications) & MCP JSON-RPC 2.0", () -> {
+            final String testToken = "test-bridge-token-0123456789";
+            final byte[] mockPng = new byte[] { (byte) 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x01, 0x02 };
+            final List<String> recordedCalls = Collections.synchronizedList(new ArrayList<>());
+
+            LocalAgentBridgeServer.Delegate delegate = new LocalAgentBridgeServer.Delegate() {
+                @Override public boolean isConnected() { return true; }
+                @Override public String getDeviceName() { return "MockPhone"; }
+                @Override public int getVideoWidth() { return 1080; }
+                @Override public int getVideoHeight() { return 2400; }
+                @Override public byte[] capturePng() { return mockPng; }
+                @Override public String dumpUiXml() { return "<hierarchy><node text=\"OK\"/></hierarchy>"; }
+                @Override public void tap(int x, int y) { recordedCalls.add("tap:" + x + "," + y); }
+                @Override public void swipe(int x1, int y1, int x2, int y2, int durationMs) {
+                    recordedCalls.add("swipe:" + x1 + "," + y1 + "," + x2 + "," + y2 + "," + durationMs);
+                }
+                @Override public void sendText(String text) { recordedCalls.add("text:" + text); }
+                @Override public void sendAction(String action) { recordedCalls.add("action:" + action); }
+                @Override public void sendKey(int keycode) { recordedCalls.add("key:" + keycode); }
+                @Override public void startApp(String pkg) { recordedCalls.add("app:" + pkg); }
+                @Override public List<NotificationParser.PhoneNotification> getRecentNotifications() {
+                    return Collections.singletonList(new NotificationParser.PhoneNotification(
+                            "k1", "com.android.mms", "验证码", "您的验证码为 482910", "482910", 1700000000000L));
+                }
+            };
+
+            LocalAgentBridgeServer server = new LocalAgentBridgeServer(0, testToken, delegate);
+            server.start();
+            try {
+                assertTrue(server.isRunning(), "bridge server running");
+                int port = server.getPort();
+                assertTrue(port > 0, "ephemeral loopback port bound");
+                String base = "http://127.0.0.1:" + port;
+
+                // 1. /health works unauthenticated
+                HttpResult health = httpRequest("GET", base + "/health", null, null);
+                assertEquals(200, health.status, "/health status");
+                assertTrue(health.body.contains("\"ok\":true"), "/health ok");
+                assertTrue(health.body.contains("\"connected\":true"), "/health connected");
+                assertTrue(health.body.contains("\"version\":\"2.0.0\""), "/health version");
+
+                // 2. Bearer auth check (401 without token or wrong token, 200 with valid Bearer / query token)
+                HttpResult noAuth = httpRequest("GET", base + "/notifications", null, null);
+                assertEquals(401, noAuth.status, "/notifications without token must return 401");
+                HttpResult badAuth = httpRequest("GET", base + "/notifications", "wrong-token", null);
+                assertEquals(401, badAuth.status, "/notifications wrong token must return 401");
+
+                HttpResult notifOk = httpRequest("GET", base + "/notifications", testToken, null);
+                assertEquals(200, notifOk.status, "/notifications with Bearer token");
+                assertTrue(notifOk.body.contains("\"otpCode\":\"482910\""), "/notifications OTP payload");
+
+                HttpResult queryAuth = httpRequest("GET", base + "/notifications?token=" + testToken, null, null);
+                assertEquals(200, queryAuth.status, "/notifications with ?token= auth");
+
+                // 3. REST /tap and /text
+                HttpResult tapRes = httpRequest("POST", base + "/tap", testToken, "{\"x\":540,\"y\":1200}");
+                assertEquals(200, tapRes.status, "POST /tap status");
+                assertTrue(recordedCalls.contains("tap:540,1200"), "REST /tap delegated");
+
+                HttpResult textRes = httpRequest("POST", base + "/text", testToken, "{\"text\":\"你好 PICO\"}");
+                assertEquals(200, textRes.status, "POST /text status");
+                assertTrue(recordedCalls.contains("text:你好 PICO"), "REST /text delegated");
+
+                // 4. MCP JSON-RPC 2.0: initialize, tools/list, tools/call
+                HttpResult mcpInit = httpRequest("POST", base + "/mcp", testToken,
+                        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}");
+                assertEquals(200, mcpInit.status, "MCP initialize HTTP 200");
+                assertTrue(mcpInit.body.contains("\"protocolVersion\":\"2024-11-05\""), "MCP protocolVersion");
+                assertTrue(mcpInit.body.contains("\"name\":\"picophone-mirror\""), "MCP serverInfo");
+
+                HttpResult mcpList = httpRequest("POST", base + "/mcp", testToken,
+                        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}");
+                assertEquals(200, mcpList.status, "MCP tools/list HTTP 200");
+                for (String tool : new String[] {
+                        "phone_info", "phone_screenshot", "phone_ui_tree",
+                        "phone_tap", "phone_swipe", "phone_text",
+                        "phone_action", "phone_start_app", "phone_notifications"
+                }) {
+                    assertTrue(mcpList.body.contains("\"" + tool + "\""), "MCP tools/list contains " + tool);
+                }
+
+                HttpResult mcpTap = httpRequest("POST", base + "/mcp", testToken,
+                        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\","
+                                + "\"params\":{\"name\":\"phone_tap\",\"arguments\":{\"x\":320,\"y\":640}}}");
+                assertEquals(200, mcpTap.status, "MCP tools/call phone_tap HTTP 200");
+                assertTrue(recordedCalls.contains("tap:320,640"), "MCP phone_tap delegated");
+
+                HttpResult mcpShot = httpRequest("POST", base + "/mcp", testToken,
+                        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\","
+                                + "\"params\":{\"name\":\"phone_screenshot\",\"arguments\":{}}}");
+                assertEquals(200, mcpShot.status, "MCP tools/call phone_screenshot HTTP 200");
+                assertTrue(mcpShot.body.contains("\"mimeType\":\"image/png\""), "MCP screenshot mimeType");
+                assertTrue(mcpShot.body.contains(Base64.getEncoder().encodeToString(mockPng)),
+                        "MCP screenshot base64 payload");
+
+                HttpResult mcpNotifs = httpRequest("POST", base + "/mcp", testToken,
+                        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\","
+                                + "\"params\":{\"name\":\"phone_notifications\",\"arguments\":{}}}");
+                assertEquals(200, mcpNotifs.status, "MCP tools/call phone_notifications HTTP 200");
+                assertTrue(mcpNotifs.body.contains("482910"), "MCP phone_notifications contains OTP");
+            } finally {
+                server.stop();
+                assertTrue(!server.isRunning(), "bridge server stopped cleanly");
+            }
+        });
+
         System.out.println("");
         System.out.println("UnitTests Summary: " + passed + " passed, " + failed + " failed.");
         if (failed > 0) {
             System.exit(1);
         }
+    }
+
+    private static SSLContext createServerSslContext(AdbKeyPair serverKp) throws GeneralSecurityException {
+        final X509Certificate cert = serverKp.createSelfSignedCertificate();
+        final X509Certificate[] chain = new X509Certificate[] { cert };
+        final String alias = "adb-server";
+
+        X509ExtendedKeyManager km = new X509ExtendedKeyManager() {
+            @Override public String[] getClientAliases(String kt, Principal[] iss) { return null; }
+            @Override public String chooseClientAlias(String[] kt, Principal[] iss, Socket s) { return null; }
+            @Override public String[] getServerAliases(String kt, Principal[] iss) { return new String[] { alias }; }
+            @Override public String chooseServerAlias(String kt, Principal[] iss, Socket s) { return alias; }
+            @Override public String chooseEngineServerAlias(String kt, Principal[] iss, SSLEngine e) { return alias; }
+            @Override public X509Certificate[] getCertificateChain(String a) { return alias.equals(a) ? chain.clone() : null; }
+            @Override public PrivateKey getPrivateKey(String a) { return alias.equals(a) ? serverKp.getPrivateKey() : null; }
+        };
+
+        X509ExtendedTrustManager tm = new X509ExtendedTrustManager() {
+            @Override public void checkClientTrusted(X509Certificate[] c, String a) {}
+            @Override public void checkServerTrusted(X509Certificate[] c, String a) {}
+            @Override public void checkClientTrusted(X509Certificate[] c, String a, Socket s) {}
+            @Override public void checkServerTrusted(X509Certificate[] c, String a, Socket s) {}
+            @Override public void checkClientTrusted(X509Certificate[] c, String a, SSLEngine e) {}
+            @Override public void checkServerTrusted(X509Certificate[] c, String a, SSLEngine e) {}
+            @Override public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
+        };
+
+        SSLContext ctx = SSLContext.getInstance("TLS");
+        ctx.init(new KeyManager[] { km }, new TrustManager[] { tm }, new SecureRandom());
+        return ctx;
+    }
+
+    private static void writePairingPacket(OutputStream out, int type, byte[] payload) throws IOException {
+        ByteBuffer hdr = ByteBuffer.allocate(6).order(ByteOrder.BIG_ENDIAN);
+        hdr.put((byte) AdbPairingClient.PACKET_VERSION);
+        hdr.put((byte) type);
+        hdr.putInt(payload.length);
+        out.write(hdr.array());
+        out.write(payload);
+        out.flush();
+    }
+
+    private static byte[] readPairingPacket(InputStream in, int expectedType) throws IOException {
+        byte[] hdr = new byte[6];
+        AdbProtocol.readFully(in, hdr, 0, 6);
+        ByteBuffer bb = ByteBuffer.wrap(hdr).order(ByteOrder.BIG_ENDIAN);
+        int ver = bb.get() & 0xff;
+        int type = bb.get() & 0xff;
+        int len = bb.getInt();
+        assertEquals(AdbPairingClient.PACKET_VERSION, ver, "pairing pkt version");
+        assertEquals(expectedType, type, "pairing pkt type");
+        byte[] payload = new byte[len];
+        AdbProtocol.readFully(in, payload, 0, len);
+        return payload;
+    }
+
+    private static void handleMockSyncStream(
+            InputStream in,
+            OutputStream out,
+            int remId,
+            int cliLocalId,
+            byte[] fileData
+    ) throws IOException {
+        while (true) {
+            AdbProtocol.Packet pkt = AdbProtocol.readPacket(in);
+            if (pkt.command == AdbProtocol.A_OKAY) {
+                continue;
+            }
+            if (pkt.command == AdbProtocol.A_CLSE) {
+                return;
+            }
+            if (pkt.command != AdbProtocol.A_WRTE) {
+                continue;
+            }
+            AdbProtocol.writePacket(out, AdbProtocol.buildOkay(remId, cliLocalId));
+            byte[] req = pkt.payload;
+            if (req.length < 8) {
+                continue;
+            }
+            String cmd = new String(req, 0, 4, StandardCharsets.US_ASCII);
+            int argLen = ByteBuffer.wrap(req, 4, 4).order(ByteOrder.LITTLE_ENDIAN).getInt();
+            String path = (argLen > 0 && req.length >= 8 + argLen)
+                    ? new String(req, 8, argLen, StandardCharsets.UTF_8) : "";
+
+            if ("QUIT".equals(cmd)) {
+                AdbProtocol.writePacket(out, AdbProtocol.buildClose(remId, cliLocalId));
+                return;
+            } else if ("LIST".equals(cmd)) {
+                ByteArrayOutputStream resp = new ByteArrayOutputStream();
+                writeDent(resp, 0040755, 0, 100, ".");
+                writeDent(resp, 0040755, 0, 100, "..");
+                writeDent(resp, 0100644, 100, 1000, "old.jpg");
+                writeDent(resp, 0100644, 2048, 2000, "new.jpg");
+                writeDent(resp, 0040755, 0, 500, "SubFolder");
+                resp.write("DONE".getBytes(StandardCharsets.US_ASCII));
+                resp.write(new byte[16]); // 20B dent_v1 DONE
+                byte[] bytes = resp.toByteArray();
+                AdbProtocol.writePacket(out, AdbProtocol.buildWrite(remId, cliLocalId, bytes, 0, bytes.length));
+            } else if ("RECV".equals(cmd)) {
+                ByteArrayOutputStream resp = new ByteArrayOutputStream();
+                if (path.contains("missing")) {
+                    byte[] msg = "No such file".getBytes(StandardCharsets.UTF_8);
+                    resp.write("FAIL".getBytes(StandardCharsets.US_ASCII));
+                    resp.write(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(msg.length).array());
+                    resp.write(msg);
+                } else {
+                    int split = 1024;
+                    writeSyncData(resp, fileData, 0, split);
+                    writeSyncData(resp, fileData, split, fileData.length - split);
+                    resp.write("DONE".getBytes(StandardCharsets.US_ASCII));
+                    resp.write(new byte[4]);
+                }
+                byte[] bytes = resp.toByteArray();
+                AdbProtocol.writePacket(out, AdbProtocol.buildWrite(remId, cliLocalId, bytes, 0, bytes.length));
+            }
+        }
+    }
+
+    private static void writeDent(ByteArrayOutputStream out, int mode, int size, int mtime, String name) throws IOException {
+        byte[] nameBytes = name.getBytes(StandardCharsets.UTF_8);
+        ByteBuffer bb = ByteBuffer.allocate(20 + nameBytes.length).order(ByteOrder.LITTLE_ENDIAN);
+        bb.put("DENT".getBytes(StandardCharsets.US_ASCII));
+        bb.putInt(mode);
+        bb.putInt(size);
+        bb.putInt(mtime);
+        bb.putInt(nameBytes.length);
+        bb.put(nameBytes);
+        out.write(bb.array());
+    }
+
+    private static void writeSyncData(ByteArrayOutputStream out, byte[] data, int off, int len) throws IOException {
+        ByteBuffer hdr = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN);
+        hdr.put("DATA".getBytes(StandardCharsets.US_ASCII));
+        hdr.putInt(len);
+        out.write(hdr.array());
+        out.write(data, off, len);
+    }
+
+    private static final class HttpResult {
+        final int status;
+        final String body;
+        HttpResult(int status, String body) {
+            this.status = status;
+            this.body = body;
+        }
+    }
+
+    private static HttpResult httpRequest(String method, String urlStr, String bearerToken, String jsonBody)
+            throws IOException {
+        HttpURLConnection conn = (HttpURLConnection) URI.create(urlStr).toURL().openConnection();
+        conn.setConnectTimeout(3000);
+        conn.setReadTimeout(3000);
+        conn.setRequestMethod(method);
+        if (bearerToken != null) {
+            conn.setRequestProperty("Authorization", "Bearer " + bearerToken);
+        }
+        if (jsonBody != null) {
+            byte[] bytes = jsonBody.getBytes(StandardCharsets.UTF_8);
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+            conn.setFixedLengthStreamingMode(bytes.length);
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(bytes);
+            }
+        }
+        int code = conn.getResponseCode();
+        InputStream stream = (code >= 400) ? conn.getErrorStream() : conn.getInputStream();
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        if (stream != null) {
+            try (InputStream is = stream) {
+                byte[] buf = new byte[4096];
+                int r;
+                while ((r = is.read(buf)) != -1) {
+                    baos.write(buf, 0, r);
+                }
+            }
+        }
+        conn.disconnect();
+        return new HttpResult(code, new String(baos.toByteArray(), StandardCharsets.UTF_8));
     }
 
     private static SocketFactory redirectSocketFactory(final int targetPort) {

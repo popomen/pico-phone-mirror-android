@@ -24,6 +24,7 @@ public final class ScrcpyProtocol {
     public static final int CLIPBOARD_TEXT_MAX_LENGTH = CONTROL_MSG_MAX_SIZE - 14;
     public static final int START_APP_NAME_MAX_LENGTH = 255;
     public static final int SCAN_FILE_PATH_MAX_LENGTH = 256;
+    public static final int UHID_NAME_MAX_LENGTH = 127;
     public static final int DEVICE_MSG_TEXT_MAX_LENGTH = (1 << 18) - 5;
 
     // Packet header flags (scrcpy 5.1)
@@ -305,6 +306,53 @@ public final class ScrcpyProtocol {
         return new byte[] { (byte) TYPE_ROTATE_DEVICE };
     }
 
+    /** Type 12: UHID_CREATE (10 + nameLen + descLen bytes) */
+    public static byte[] serializeUhidCreate(
+            int id,
+            int vendorId,
+            int productId,
+            String name,
+            byte[] reportDesc
+    ) {
+        byte[] nameUtf8 = truncateUtf8(name, UHID_NAME_MAX_LENGTH);
+        byte[] desc = reportDesc != null ? reportDesc : new byte[0];
+        int descLen = Math.min(desc.length, 0xffff);
+        ByteBuffer buf = ByteBuffer.allocate(10 + nameUtf8.length + descLen).order(ByteOrder.BIG_ENDIAN);
+        buf.put((byte) TYPE_UHID_CREATE);
+        buf.putShort((short) (id & 0xffff));
+        buf.putShort((short) (vendorId & 0xffff));
+        buf.putShort((short) (productId & 0xffff));
+        buf.put((byte) (nameUtf8.length & 0xff));
+        buf.put(nameUtf8);
+        buf.putShort((short) (descLen & 0xffff));
+        if (descLen > 0) {
+            buf.put(desc, 0, descLen);
+        }
+        return buf.array();
+    }
+
+    /** Type 13: UHID_INPUT (5 + dataLen bytes) */
+    public static byte[] serializeUhidInput(int id, byte[] data) {
+        byte[] payload = data != null ? data : new byte[0];
+        int len = Math.min(payload.length, 0xffff);
+        ByteBuffer buf = ByteBuffer.allocate(5 + len).order(ByteOrder.BIG_ENDIAN);
+        buf.put((byte) TYPE_UHID_INPUT);
+        buf.putShort((short) (id & 0xffff));
+        buf.putShort((short) (len & 0xffff));
+        if (len > 0) {
+            buf.put(payload, 0, len);
+        }
+        return buf.array();
+    }
+
+    /** Type 14: UHID_DESTROY (3 bytes) */
+    public static byte[] serializeUhidDestroy(int id) {
+        ByteBuffer buf = ByteBuffer.allocate(3).order(ByteOrder.BIG_ENDIAN);
+        buf.put((byte) TYPE_UHID_DESTROY);
+        buf.putShort((short) (id & 0xffff));
+        return buf.array();
+    }
+
     /** Type 16: START_APP (2 + len bytes, 1B length prefix, max 255B UTF-8) */
     public static byte[] serializeStartApp(String name) {
         byte[] utf8 = truncateUtf8(name, START_APP_NAME_MAX_LENGTH);
@@ -318,6 +366,21 @@ public final class ScrcpyProtocol {
     /** Type 17: RESET_VIDEO (1 byte) */
     public static byte[] serializeResetVideo() {
         return new byte[] { (byte) TYPE_RESET_VIDEO };
+    }
+
+    /** Type 18: CAMERA_SET_TORCH (2 bytes) */
+    public static byte[] serializeCameraSetTorch(boolean on) {
+        return new byte[] { (byte) TYPE_CAMERA_SET_TORCH, (byte) (on ? 1 : 0) };
+    }
+
+    /** Type 19: CAMERA_ZOOM_IN (1 byte) */
+    public static byte[] serializeCameraZoomIn() {
+        return new byte[] { (byte) TYPE_CAMERA_ZOOM_IN };
+    }
+
+    /** Type 20: CAMERA_ZOOM_OUT (1 byte) */
+    public static byte[] serializeCameraZoomOut() {
+        return new byte[] { (byte) TYPE_CAMERA_ZOOM_OUT };
     }
 
     /** Type 21: RESIZE_DISPLAY (5 bytes) */

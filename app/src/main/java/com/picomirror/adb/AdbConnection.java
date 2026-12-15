@@ -22,6 +22,9 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import javax.net.SocketFactory;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLException;
+import javax.net.ssl.SSLSocket;
 
 /**
  * Pure-Java multiplexed TCP ADB client connection (ZERO android.* imports).
@@ -80,6 +83,7 @@ public final class AdbConnection implements Closeable {
     private final SocketFactory primarySocketFactory;
     private final SocketFactory fallbackSocketFactory;
     private final boolean vpnActiveHint;
+    private final AdbTransport customTransport;
     private volatile DisconnectListener disconnectListener;
 
     private Socket socket;
@@ -136,6 +140,28 @@ public final class AdbConnection implements Closeable {
         this.primarySocketFactory = primarySocketFactory != null ? primarySocketFactory : SocketFactory.getDefault();
         this.fallbackSocketFactory = fallbackSocketFactory;
         this.vpnActiveHint = vpnActiveHint;
+        this.customTransport = null;
+    }
+
+    /**
+     * Create an ADB connection backed by a custom {@link AdbTransport} (such as USB-C Host ADB).
+     */
+    public AdbConnection(AdbTransport transport, AdbKeyPair keyPair, AuthListener authListener) {
+        if (transport == null) {
+            throw new IllegalArgumentException("transport must not be null");
+        }
+        if (keyPair == null) {
+            throw new IllegalArgumentException("keyPair must not be null");
+        }
+        String target = transport.getDisplayTarget();
+        this.host = (target != null && !target.trim().isEmpty()) ? target.trim() : "usb";
+        this.port = 0;
+        this.keyPair = keyPair;
+        this.authListener = authListener;
+        this.primarySocketFactory = null;
+        this.fallbackSocketFactory = null;
+        this.vpnActiveHint = false;
+        this.customTransport = transport;
     }
 
     public void setDisconnectListener(DisconnectListener listener) {
@@ -176,6 +202,11 @@ public final class AdbConnection implements Closeable {
             throw new IOException("AdbConnection is already closed");
         }
         if (connected.get()) {
+            return;
+        }
+
+        if (customTransport != null) {
+            connectOverTransport(connectTimeoutMs, authTimeoutMs);
             return;
         }
 
@@ -288,10 +319,81 @@ public final class AdbConnection implements Closeable {
         }
     }
 
+    private void connectOverTransport(int connectTimeoutMs, int authTimeoutMs)
+            throws IOException, GeneralSecurityException {
+        HandshakeStage stage = HandshakeStage.AWAITING_CNXN_OR_AUTH;
+        try {
+            customTransport.setSoTimeout(Math.max(connectTimeoutMs, 10_000));
+            InputStream in = customTransport.getInputStream();
+            OutputStream out = customTransport.getOutputStream();
+
+            synchronized (writeLock) {
+                if (closed.get()) {
+                    throw new IOException("ADB connection closed");
+                }
+                this.rawIn = in;
+                this.rawOut = out;
+            }
+
+            sendRawPacket(AdbProtocol.buildConnect());
+
+            boolean sentSignature = false;
+            boolean sentPublicKey = false;
+
+            while (true) {
+                AdbProtocol.Packet pkt = AdbProtocol.readPacket(in);
+
+                if (pkt.command == AdbProtocol.A_CNXN) {
+                    this.peerVersion = pkt.arg0;
+                    if (pkt.arg1 > 0) {
+                        this.peerMaxData = Math.min(AdbProtocol.MAXDATA, pkt.arg1);
+                    }
+                    this.deviceBanner = decodeNullTerminatedUtf8(pkt.payload);
+                    break;
+                } else if (pkt.command == AdbProtocol.A_AUTH && pkt.arg0 == AdbProtocol.AUTH_TOKEN) {
+                    if (!sentSignature) {
+                        byte[] sig = keyPair.signToken(pkt.payload);
+                        sentSignature = true;
+                        stage = HandshakeStage.AWAITING_SIGNATURE_REPLY;
+                        sendRawPacket(AdbProtocol.buildAuth(AdbProtocol.AUTH_SIGNATURE, sig));
+                    } else if (!sentPublicKey) {
+                        sentPublicKey = true;
+                        stage = HandshakeStage.AWAITING_USER_APPROVAL;
+                        customTransport.setSoTimeout(Math.max(authTimeoutMs, 15_000));
+                        if (authListener != null) {
+                            authListener.onAuthorizing();
+                        }
+                        sendRawPacket(AdbProtocol.buildAuth(
+                                AdbProtocol.AUTH_RSAPUBLICKEY, keyPair.getAdbPublicKeyPayload()));
+                    } else {
+                        throw new IOException("手机端拒绝了 ADB 身份认证");
+                    }
+                } else if (pkt.command == AdbProtocol.A_STLS) {
+                    throw new IOException("当前传输通道不支持 ADB TLS 升级");
+                } else {
+                    throw new IOException("收到异常的 ADB 握手指令: " + AdbProtocol.commandName(pkt.command));
+                }
+            }
+
+            customTransport.setSoTimeout(0);
+            connected.set(true);
+            readerThread = new Thread(this::readerLoop, "adb-reader-" + host);
+            readerThread.setDaemon(true);
+            readerThread.start();
+        } catch (IOException e) {
+            close();
+            throw formatHandshakeException(e, stage, false, false, 0L);
+        } catch (GeneralSecurityException e) {
+            close();
+            throw e;
+        }
+    }
+
     private AttemptResult tryConnectWithFactory(SocketFactory factory, int connectTimeoutMs, int authTimeoutMs) {
         HandshakeStage stage = HandshakeStage.CONNECTING_TCP;
         long tcpConnectMs = -1L;
         Socket sock = null;
+        boolean tlsUpgraded = false;
         try {
             long t0 = System.nanoTime();
             sock = factory.createSocket();
@@ -301,7 +403,8 @@ public final class AdbConnection implements Closeable {
             sock.setKeepAlive(true);
             sock.setSoTimeout(Math.max(connectTimeoutMs, 10_000));
 
-            InputStream in = new BufferedInputStream(sock.getInputStream(), 64 * 1024);
+            // Keep raw unbuffered stream during handshake so A_STLS TLS upgrade never loses buffered bytes
+            InputStream in = sock.getInputStream();
             OutputStream out = sock.getOutputStream();
 
             synchronized (writeLock) {
@@ -357,13 +460,38 @@ public final class AdbConnection implements Closeable {
                         );
                     }
                 } else if (pkt.command == AdbProtocol.A_STLS) {
-                    clearAttemptSocket(sock);
-                    return AttemptResult.fail(
-                            new IOException("目标端口 " + port + " 需要无线配对 TLS（请先配对或改用 tcpip:5555 端口）"),
-                            stage,
-                            tcpConnectMs,
-                            true
-                    );
+                    if (tlsUpgraded) {
+                        clearAttemptSocket(sock);
+                        return AttemptResult.fail(
+                                new IOException("收到重复的 ADB TLS 升级指令"),
+                                stage,
+                                tcpConnectMs,
+                                true
+                        );
+                    }
+                    // Transparently upgrade to TLSv1.3 for Android 11+ _adb-tls-connect._tcp
+                    sendRawPacket(AdbProtocol.buildStls());
+                    SSLContext sslContext = keyPair.createClientSslContext();
+                    SSLSocket sslSock = (SSLSocket) sslContext.getSocketFactory()
+                            .createSocket(sock, host, port, true);
+                    sslSock.setUseClientMode(true);
+                    sslSock.setEnabledProtocols(new String[] { "TLSv1.3" });
+                    sslSock.setSoTimeout(Math.max(connectTimeoutMs, 10_000));
+                    sslSock.startHandshake();
+
+                    sock = sslSock;
+                    in = sslSock.getInputStream();
+                    out = sslSock.getOutputStream();
+                    synchronized (writeLock) {
+                        if (closed.get()) {
+                            closeQuietly(sslSock);
+                            return AttemptResult.fail(new IOException("ADB connection closed"), stage, tcpConnectMs, true);
+                        }
+                        this.socket = sslSock;
+                        this.rawIn = in;
+                        this.rawOut = out;
+                    }
+                    tlsUpgraded = true;
                 } else {
                     clearAttemptSocket(sock);
                     return AttemptResult.fail(
@@ -375,14 +503,37 @@ public final class AdbConnection implements Closeable {
                 }
             }
 
-            // Connected! Remove read timeout for multiplexed long-lived streams
+            // Connected! Buffer incoming stream for multiplexed streaming and clear read timeout
+            synchronized (writeLock) {
+                if (closed.get()) {
+                    closeQuietly(sock);
+                    return AttemptResult.fail(new IOException("ADB connection closed"), stage, tcpConnectMs, true);
+                }
+                this.rawIn = new BufferedInputStream(in, 64 * 1024);
+            }
             sock.setSoTimeout(0);
             return AttemptResult.ok();
         } catch (GeneralSecurityException e) {
             clearAttemptSocket(sock);
             return AttemptResult.failSecurity(e, stage, tcpConnectMs);
+        } catch (SSLException e) {
+            clearAttemptSocket(sock);
+            return AttemptResult.fail(
+                    new IOException("无线调试 TLS 握手失败：该设备尚未信任本机密钥，请先通过「无线配对」完成配对后再连接", e),
+                    stage,
+                    tcpConnectMs,
+                    true
+            );
         } catch (IOException e) {
             clearAttemptSocket(sock);
+            if (tlsUpgraded) {
+                return AttemptResult.fail(
+                        new IOException("无线调试 TLS 认证未通过：该设备尚未信任本机密钥，请先通过「无线配对」完成配对后再连接", e),
+                        stage,
+                        tcpConnectMs,
+                        true
+                );
+            }
             return AttemptResult.fail(e, stage, tcpConnectMs, false);
         }
     }
@@ -476,6 +627,49 @@ public final class AdbConnection implements Closeable {
             streams.remove(localId, stream);
             stream.close();
             throw e;
+        }
+    }
+
+    /**
+     * Request adbd to restart in TCP/IP mode on the specified port (opens "tcpip:<port>")
+     * and return the daemon's response message.
+     */
+    public String enableTcpip(int targetPort, int timeoutMs) throws IOException {
+        if (!isConnected()) {
+            throw new IOException("ADB connection is not open");
+        }
+        if (targetPort < 1 || targetPort > 65535) {
+            throw new IllegalArgumentException("Invalid TCP/IP port: " + targetPort);
+        }
+        int effTimeout = Math.max(500, timeoutMs);
+        AdbStream stream = open("tcpip:" + targetPort, Math.min(effTimeout, 5000));
+        AtomicBoolean timedOut = new AtomicBoolean(false);
+        ScheduledFuture<?> watchdog = timeoutExec.schedule(() -> {
+            timedOut.set(true);
+            stream.close();
+        }, effTimeout, TimeUnit.MILLISECONDS);
+
+        try {
+            InputStream in = stream.getInputStream();
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buf = new byte[512];
+            int r;
+            try {
+                while ((r = in.read(buf)) != -1) {
+                    out.write(buf, 0, r);
+                }
+            } catch (IOException readErr) {
+                if (out.size() == 0 && !timedOut.get()) {
+                    throw readErr;
+                }
+            }
+            if (timedOut.get() && out.size() == 0) {
+                throw new IOException("ADB tcpip:" + targetPort + " timed out");
+            }
+            return out.toString(StandardCharsets.UTF_8.name()).trim();
+        } finally {
+            watchdog.cancel(false);
+            stream.close();
         }
     }
 
@@ -615,6 +809,12 @@ public final class AdbConnection implements Closeable {
         if (s != null) {
             try {
                 s.close();
+            } catch (IOException ignored) {}
+        }
+        AdbTransport t = this.customTransport;
+        if (t != null) {
+            try {
+                t.close();
             } catch (IOException ignored) {}
         }
     }

@@ -1,17 +1,33 @@
 # Build & APK outputs
 build/
 dist/
+*.apk
+*.idsig
+*.aab
 
-# Local secrets & device-specific overrides (never commit)
+# Local secrets, personal notes & device-specific overrides (keep locally, never commit)
 .env
-.env.local
-.env.*.local
+.env.*
+!.env.example
 local.properties
+*.local
+*.local.*
+AGENTS.local.md
+CLAUDE.local.md
+secrets/
+*secret*.json
+*credentials*.json
 
-# Signing keystores (keep local for consistent upgrades; do not commit private keys)
-keystore/*.jks
+# Signing keystores & private keys (keep local for consistent upgrades; never commit)
+keystore/*
 *.jks
 *.keystore
+*.p12
+*.pfx
+*.pem
+*.key
+adbkey
+adbkey.pub
 
 # Logs & runtime/dependency artifacts
 *.log
